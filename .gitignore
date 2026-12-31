@@ -1,0 +1,17 @@
+target/
+node_modules/
+dist/
+release/
+release*/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.log
+.DS_Store
+artifacts/
+clients/desktop/resources/zion*
+clients/desktop/resources/derive_addr*
+clients/desktop/resources/srbminer/
+*.bak*

@@ -1,0 +1,19 @@
+[
+  {
+    "method": "eth_getTransactionCount",
+    "params": [
+      "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+      "latest"
+    ]
+  },
+  {
+    "method": "eth_gasPrice",
+    "params": []
+  },
+  {
+    "method": "eth_sendRawTransaction",
+    "params": [
+      "0xf86d07843b9aca00830493e094333333333333333333333333333333333333333387038d7ea4c680008082422ea0856af2eb340cb4813dab17b4cf17d647b87e15aa95b2d0ed6c01527ce2e09d45a01d4f28274c40e33971ececc64a8e109bc8f15dff230eacae5c8e1f0af486e59c"
+    ]
+  }
+]

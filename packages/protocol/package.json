@@ -1,0 +1,16 @@
+{
+  "name": "@zion/protocol",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./downloads": "./src/downloads.ts",
+    "./desktop-bridge": "./src/desktop-bridge.ts",
+    "./http": "./src/http.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsx --test test/*.test.ts"
+  }
+}

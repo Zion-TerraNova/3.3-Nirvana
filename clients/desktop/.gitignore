@@ -1,0 +1,12 @@
+# clients/desktop — build artefakty a binárky (D-008)
+node_modules/
+dist/
+resources/
+local-resources/
+*.tsbuildinfo
+release/
+release-local/
+release-local-public/
+release-internal/
+release-linux-public/
+release-linux-vip/

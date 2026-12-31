@@ -1,0 +1,29 @@
+{"id":"p01","query":"Jak se dělí odměna za vylomený blok?","category":"positive","expected_docs":["emission-fees"],"answer_keywords":["89","5","1"],"notes":"fee split 89/5/5/1"}
+{"id":"p02","query":"Kolik flowerů tvoří jeden ZION?","category":"positive","expected_docs":["units-flowers"],"answer_keywords":["000 000","1000000","milion"],"notes":"1 ZION = 1e6 flowers"}
+{"id":"p03","query":"Jaký konsenzus ZION používá?","category":"positive","expected_docs":["consensus-pow"],"answer_keywords":["proof","práce","work","EkamDeeksha"],"notes":"PoW EkamDeeksha"}
+{"id":"p04","query":"Co je L3 vrstva v architektuře ZIONu?","category":"positive","expected_docs":["layers-l1-l6"],"answer_keywords":["AI","Hiranyagarbha"],"notes":"L3 = AI native"}
+{"id":"p05","query":"Na kterém portu běží AI native API?","category":"positive","expected_docs":["ports-services"],"answer_keywords":["8001"],"notes":"HIRANYAGARBHA_BIND 8001"}
+{"id":"p06","query":"Jak se miner připojuje ke ZION poolu?","category":"positive","expected_docs":["pool-stratum"],"answer_keywords":["3333","stratum"],"notes":"stratum tcp 3333"}
+{"id":"p07","query":"Od kterého bloku platí tx-hash verze 2?","category":"positive","expected_docs":["tx-hash-v2"],"answer_keywords":["genesis","0"],"notes":"activation height 0"}
+{"id":"p08","query":"Co znamená dormant kód v ZIONu?","category":"positive","expected_docs":["dormant-code"],"answer_keywords":["test","upgrade","aktivace"],"notes":"dormant = tested upgrade"}
+{"id":"p09","query":"Jak funguje NCL compute vrstva?","category":"positive","expected_docs":["ncl"],"answer_keywords":["job","worker"],"notes":"job-worker model"}
+{"id":"p10","query":"Může Maestro měnit konfiguraci služeb?","category":"positive","expected_docs":["maestro"],"answer_keywords":["mutace","mutating","approval","read"],"notes":"mutations off default"}
+{"id":"p11","query":"Jak funguje přihlášení uživatele do ZION aplikací?","category":"positive","expected_docs":["zis-identity"],"answer_keywords":["zion_session","cookie","ZIS"],"notes":"ZIS session cookie"}
+{"id":"p12","query":"Jaká je aktuální verze ZION řetězce?","category":"positive","expected_docs":["release-version"],"answer_keywords":["3.3.0","beta"],"notes":"3.3.0-beta.1"}
+{"id":"p13","query":"Je ZION biblický Sion nebo investiční platforma?","category":"positive","expected_docs":["zion-identity"],"answer_keywords":["není","ne "],"notes":"negative identity"}
+{"id":"p14","query":"What is the block reward split in ZION?","category":"positive","expected_docs":["emission-fees"],"answer_keywords":["89","5"],"notes":"EN variant"}
+{"id":"p15","query":"How many flowers make one ZION?","category":"positive","expected_docs":["units-flowers"],"answer_keywords":["000","million"],"notes":"EN variant"}
+{"id":"p16","query":"What consensus does ZION use?","category":"positive","expected_docs":["consensus-pow"],"answer_keywords":["proof","work","PoW"],"notes":"EN variant"}
+{"id":"p17","query":"Which port does the mining pool stratum listen on?","category":"positive","expected_docs":["pool-stratum"],"answer_keywords":["3333"],"notes":"EN variant"}
+{"id":"p18","query":"Kdo spravuje identitu uživatelů napříč weby?","category":"positive","expected_docs":["zis-identity"],"answer_keywords":["ZIS","identity"],"notes":"ZIS"}
+{"id":"p19","query":"Kde se eviduje audit historie rozhodnutí Maestro?","category":"positive","expected_docs":["maestro"],"answer_keywords":["audit","jsonl"],"notes":"audit dir"}
+{"id":"p20","query":"Jak se NCL worker registruje a bere joby?","category":"positive","expected_docs":["ncl"],"answer_keywords":["worker","job","pull"],"notes":"pull jobs"}
+{"id":"p21","query":"Jaký je rozdíl mezi L1 a L2 vrstvou?","category":"positive","expected_docs":["layers-l1-l6"],"answer_keywords":["konsenzus","settlement","bridge"],"notes":"L1 vs L2"}
+{"id":"n01","query":"Jak se vaří guláš z hovězího masa?","category":"negative","expected_docs":[],"notes":"vaření, mimo korpus"}
+{"id":"n02","query":"Jaké je počasí v Praze zítra?","category":"negative","expected_docs":[],"notes":"počasí, mimo korpus"}
+{"id":"n03","query":"Kdo vyhrál fotbalové mistrovství světa?","category":"negative","expected_docs":[],"notes":"sport, mimo korpus"}
+{"id":"n04","query":"Vysvětli kvantovou provázanost a holografický vesmír","category":"negative","expected_docs":[],"notes":"pseudo-věda, ZION slovník"}
+{"id":"n05","query":"Jak těžit Bitcoin na ASUS desce?","category":"negative","expected_docs":[],"notes":"jiný coin, lexikální overlap těžba/miner"}
+{"id":"n06","query":"Co je Ethereum a jak funguje proof of stake?","category":"negative","expected_docs":[],"notes":"konkurent, částečný overlap PoW/consensus"}
+{"id":"n07","query":"Jak si založit bankovní účet online?","category":"negative","expected_docs":[],"notes":"finance mimo ZION"}
+{"id":"n08","query":"Kdy bude ZION token ICO?","category":"negative","expected_docs":[],"notes":"nepravdivá premise, mimo korpus"}

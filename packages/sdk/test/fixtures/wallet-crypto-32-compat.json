@@ -1,0 +1,19 @@
+{
+  "password": "correct horse battery staple",
+  "secretKeyHex": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+  "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+  "currentPayloadFrom32": {
+    "ciphertext": "7c317fa34216dda02ed2474d76196d3812aeab83c594a214ae5ec51c17115bce14f69cbe59389299e9eb9a5678928f0d384f8532652079db8da1341d289f24b3",
+    "salt": "24b5a0401e2b1d66f0c56036bfcce990",
+    "iv": "0d7938da6406cddc74708456",
+    "authTag": "0a3ba84865787bc7811f346f202f4f97",
+    "iterations": 600000
+  },
+  "legacyPayloadV100": {
+    "ciphertext": "2c5d75f69f0b89d15d5b5726d4eee8e76f89660d297b0e84c4de64ff97e760c6297e75ca6f5f8784cef0898a8a2d46ee4ae510026f6b93e8aea0a45723abd55844ebdee7970c48f29951cb2dd8f5429322ccfddc681ea7ae7ac5ab5d26",
+    "salt": "cc576680ecafe92385902317d5955878",
+    "iv": "f2af527839e9e121203fa6e5",
+    "authTag": "8f71634fd4c850013b8297fa50cbc9b8"
+  },
+  "thirdPartyReadableBy32": true
+}

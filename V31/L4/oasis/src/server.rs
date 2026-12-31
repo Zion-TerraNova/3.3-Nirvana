@@ -1,0 +1,3018 @@
+//! OASIS REST API Server — Axum HTTP server for UE5 client, mobile app, web dashboard.
+//!
+//! ## Endpoints
+//!
+//! | Method | Path | Description |
+//! |--------|------|-------------|
+//! | GET    | /health | Health check |
+//! | GET    | /api/v1/oasis/player/:address | Get player profile |
+//! | POST   | /api/v1/oasis/player/:address/xp | Award XP to player |
+//! | POST   | /api/v1/oasis/player/:address/worlds/:id/scan | Scan a world |
+//! | POST   | /api/v1/oasis/player/:address/worlds/:id/approach | Approach a world |
+//! | POST   | /api/v1/oasis/player/:address/worlds/:id/clue | Discover a world's Golden Egg clue |
+//! | GET    | /api/v1/oasis/worlds | List all OASIS worlds |
+//! | GET    | /api/v1/oasis/worlds/:id | Get a single world |
+//! | GET    | /api/v1/oasis/leaderboard | Top players by XP |
+//! | POST   | /api/v1/oasis/guild | Create a guild |
+//! | GET    | /api/v1/oasis/guild/:id | Get guild info |
+//! | POST   | /api/v1/oasis/guild/:id/join | Join a guild |
+//! | GET    | /api/v1/oasis/map | Full territory map |
+//! | GET    | /api/v1/oasis/rewards/pools | Reward pool status |
+
+use crate::anchor;
+use crate::api::{
+    ApiResponse, AvatarMintEvent, GoldenEggClaimEvent, MarketListingEvent, MarketSaleEvent,
+    MarketWebhookResponse, TerritoryTransferEvent,
+};
+use crate::auth::{require_auth, ResolvedIdentity};
+use crate::combat::{ActionType, CombatAction, CombatEngine, Combatant};
+use crate::config::OasisConfig;
+use crate::db::OasisDb;
+use crate::guild::Guild;
+use crate::hiran_bridge::OasisHiranBridge;
+use crate::metrics::{serve_metrics, OasisMetrics};
+use crate::player::Player;
+use crate::quests::QuestManager;
+use crate::rate_limit::{rate_limit_middleware, RateLimiter};
+use crate::rewards::{RewardPool, RewardSlot};
+use crate::territory::TerritoryMap;
+use crate::websocket::{ws_events_handler, ws_leaderboard_handler, WsHub};
+use crate::worlds::WorldRegistry;
+use crate::xp::{XpSource, XpSystem, MAX_WORLD_XP};
+use crate::zis_auth::ZisClient;
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    middleware,
+    response::IntoResponse,
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tower_http::cors::{Any, CorsLayer};
+use tracing::info;
+
+/// Shared application state.
+#[derive(Clone)]
+pub struct OasisState {
+    pub db: OasisDb,
+    pub config: OasisConfig,
+    pub xp_sys: Arc<XpSystem>,
+    pub quest_mgr: Arc<QuestManager>,
+    pub metrics: Arc<OasisMetrics>,
+    pub ws_hub: Option<Arc<WsHub>>,
+    pub hiran: Arc<OasisHiranBridge>,
+    pub worlds: Arc<WorldRegistry>,
+    pub zis_client: Option<ZisClient>,
+    /// Shared secret for Market → OASIS webhook endpoints
+    /// (`x-oasis-webhook-secret` header). `None` = webhooks disabled.
+    pub webhook_secret: Option<String>,
+}
+
+impl OasisState {
+    pub fn new(
+        db: OasisDb,
+        config: OasisConfig,
+        quest_mgr: Arc<QuestManager>,
+        metrics: Arc<OasisMetrics>,
+        ws_hub: Option<Arc<WsHub>>,
+    ) -> Self {
+        let daily_cap = config.daily_xp_cap;
+        let hiran = Arc::new(OasisHiranBridge::new(&config));
+        let worlds = Arc::new(WorldRegistry::load_default());
+
+        let zis_url = std::env::var("ZIS_URL")
+            .unwrap_or_else(|_| "https://auth.zionterranova.com".to_string());
+        let zis_enabled = std::env::var("OASIS_ZIS_AUTH")
+            .ok()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let zis_client = if zis_enabled {
+            Some(ZisClient::new(true, zis_url))
+        } else {
+            None
+        };
+
+        let webhook_secret = std::env::var("OASIS_WEBHOOK_SECRET")
+            .ok()
+            .filter(|s| !s.is_empty());
+
+        Self {
+            db,
+            config,
+            xp_sys: Arc::new(XpSystem { daily_cap }),
+            quest_mgr,
+            metrics,
+            ws_hub,
+            hiran,
+            worlds,
+            zis_client,
+            webhook_secret,
+        }
+    }
+}
+
+/// Build the Axum router with all OASIS routes.
+pub fn build_router(state: OasisState) -> Router {
+    let limiter = RateLimiter::new(30, 60);
+
+    // Sensitive POST endpoints under rate limit
+    let sensitive = Router::new()
+        .route("/api/v1/oasis/player/:address/xp", post(award_xp))
+        .route(
+            "/api/v1/oasis/player/:address/worlds/:id/scan",
+            post(scan_world),
+        )
+        .route(
+            "/api/v1/oasis/player/:address/worlds/:id/approach",
+            post(approach_world),
+        )
+        .route(
+            "/api/v1/oasis/player/:address/worlds/:id/discover",
+            post(discover_world),
+        )
+        .route(
+            "/api/v1/oasis/player/:address/worlds/:id/clue",
+            post(discover_world_clue),
+        )
+        .route("/api/v1/oasis/guild", post(create_guild))
+        .route("/api/v1/oasis/guild/:id/join", post(join_guild))
+        .route("/api/v1/oasis/raid-team", post(create_raid_team))
+        .route("/api/v1/oasis/raid-team/:id/join", post(join_raid_team))
+        .route(
+            "/api/v1/oasis/player/:address/quests/:quest_id/complete",
+            post(complete_quest),
+        )
+        .route("/api/v1/oasis/combat/resolve", post(resolve_combat))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth))
+        .layer(middleware::from_fn(rate_limit_middleware))
+        .layer(Extension(limiter));
+
+    Router::new()
+        .merge(sensitive)
+        .route("/health", get(health))
+        .route("/api/v1/oasis/pass/verify", post(pass_verify))
+        .route("/api/v1/oasis/player/:address", get(get_player))
+        .route("/api/v1/oasis/worlds", get(list_worlds))
+        .route("/api/v1/oasis/worlds/:id", get(get_world))
+        .route("/api/v1/oasis/leaderboard", get(leaderboard))
+        .route("/api/v1/oasis/leaderboard/top100", get(top_100_leaderboard))
+        .route("/api/v1/oasis/guild/:id", get(get_guild))
+        .route("/api/v1/oasis/guilds", get(list_guilds))
+        .route("/api/v1/oasis/map", get(territory_map))
+        // N4-4: latest OASIS-ANCHOR:v1 snapshot (verifier-facing).
+        .route("/api/v1/oasis/anchor/latest", get(anchor_latest))
+        .route("/api/v1/oasis/rewards/pools", get(reward_pools))
+        // Golden Egg
+        .route(
+            "/api/v1/oasis/golden-egg/progress/:address",
+            get(golden_egg_progress),
+        )
+        .route(
+            "/api/v1/oasis/golden-egg/leaderboard",
+            get(golden_egg_leaderboard),
+        )
+        .route("/api/v1/oasis/prize-tiers", get(prize_tiers))
+        // Market → OASIS reverse-sync webhooks (shared-secret auth inside
+        // each handler — market server has no ZIS session cookie).
+        .route("/api/v1/oasis/market/sale", post(market_sale_webhook))
+        .route("/api/v1/oasis/market/listing", post(market_listing_webhook))
+        .route(
+            "/api/v1/oasis/territory/transfer",
+            post(territory_transfer_webhook),
+        )
+        .route(
+            "/api/v1/oasis/golden-egg/claim",
+            post(golden_egg_claim_webhook),
+        )
+        .route("/api/v1/oasis/avatar/mint", post(avatar_mint_webhook))
+        // Raid Team
+        .route("/api/v1/oasis/raid-team/:id", get(get_raid_team))
+        .route("/api/v1/oasis/raid-leaderboard", get(raid_leaderboard))
+        // Quests
+        .route("/api/v1/oasis/quests", get(list_quests))
+        .route("/api/v1/oasis/player/:address/quests", get(player_quests))
+        // Avatars
+        .route("/api/v1/oasis/avatars", get(list_avatars))
+        .route("/api/v1/oasis/avatars/:id", get(get_avatar))
+        .route("/api/v1/oasis/avatars/:id/quests", get(avatar_quests))
+        // WebSocket feeds
+        .route("/api/v1/oasis/ws/leaderboard", get(ws_leaderboard_handler))
+        .route("/api/v1/oasis/ws/events", get(ws_events_handler))
+        // ── Hiran AI endpoints ──────────────────────────────────────────────
+        .route("/api/v1/oasis/ai/quest-narrative", post(ai_quest_narrative))
+        .route(
+            "/api/v1/oasis/ai/consciousness-eval",
+            post(ai_consciousness_eval),
+        )
+        .route("/api/v1/oasis/ai/npc-dialogue", post(ai_npc_dialogue))
+        .route("/api/v1/oasis/ai/hiran-health", get(ai_hiran_health))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
+        .with_state(state)
+}
+
+/// Start the HTTP server on the configured port.
+pub async fn start_server(state: OasisState) -> anyhow::Result<()> {
+    let bind = format!("{}:{}", state.config.bind, state.config.port);
+    let metrics_port = state.config.metrics_port;
+    let metrics = Arc::clone(&state.metrics);
+    let db = state.db.clone();
+    let router = build_router(state);
+    let listener = TcpListener::bind(&bind).await?;
+    info!("OASIS API server listening on http://{}", bind);
+
+    // Spawn Prometheus metrics endpoint in background
+    tokio::spawn(serve_metrics(metrics.clone(), metrics_port));
+
+    // Spawn periodic gauge refresh from DB + daily XP reset at midnight UTC
+    let anchor_db = db.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut last_reset_day: u64 = 0;
+        loop {
+            interval.tick().await;
+            if let Ok(count) = db.player_count() {
+                metrics
+                    .player_count
+                    .store(count, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Ok(count) = db.guild_count() {
+                metrics
+                    .active_guilds
+                    .store(count, std::sync::atomic::Ordering::Relaxed);
+            }
+            // Daily XP reset at UTC midnight
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let today = now / 86_400;
+            if today != last_reset_day {
+                last_reset_day = today;
+                if let Err(e) = db.reset_all_daily_xp() {
+                    tracing::warn!("Daily XP reset failed: {}", e);
+                } else {
+                    info!("Daily XP reset completed for UTC day {}", today);
+                }
+            }
+        }
+    });
+
+    // N4-4: anchor snapshot builder — OFF unless OASIS_ANCHOR_INTERVAL_SECS
+    // is set (default cadence candidate: 3600). Builds pending snapshots
+    // only; L1 submission is operator-gated (signer key, submit path).
+    let anchor_interval = std::env::var("OASIS_ANCHOR_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if anchor_interval > 0 {
+        info!(
+            "OASIS anchor builder enabled (interval {}s)",
+            anchor_interval
+        );
+        tokio::spawn(anchor::run_anchor_worker(anchor_db, anchor_interval));
+    }
+
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+// ── Handlers ─────────────────────────────────────────────────────────────────
+
+/// GET /health
+async fn health() -> impl IntoResponse {
+    #[derive(Serialize)]
+    struct Health {
+        status: &'static str,
+        service: &'static str,
+        version: &'static str,
+    }
+    Json(ApiResponse::ok(Health {
+        status: "ok",
+        service: "zion-oasis",
+        version: env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// GET /api/v1/oasis/player/:address
+async fn get_player(
+    State(state): State<OasisState>,
+    Path(address): Path<String>,
+) -> impl IntoResponse {
+    match state.db.get_or_create_player(&address) {
+        Ok(player) => (StatusCode::OK, Json(ApiResponse::ok(player))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+/// Request body for POST /api/v1/oasis/player/:address/xp
+#[derive(Debug, Deserialize)]
+pub struct AwardXpRequest {
+    pub source: String,
+    pub amount: Option<u64>,
+    pub details: Option<serde_json::Value>,
+}
+
+/// Response for XP award
+#[derive(Debug, Serialize)]
+pub struct AwardXpResponse {
+    pub address: String,
+    pub xp_awarded: u64,
+    pub total_xp: u64,
+    pub level: String,
+    pub leveled_up: bool,
+}
+
+/// Request body for scanning or approaching a world.
+#[derive(Debug, Deserialize)]
+pub struct WorldActionRequest {
+    /// Optional explicit XP amount. If omitted, defaults to a sensible
+    /// preview value (100 for scan, 25 for approach).
+    pub xp: Option<u64>,
+    /// ZION Archive Pass code — required when the target world declares
+    /// `requiredPass`. Equivalent to the `x-zion-pass` request header.
+    #[serde(default)]
+    pub pass: Option<String>,
+}
+
+/// Response for a world scan or approach.
+#[derive(Debug, Serialize)]
+pub struct WorldActionResponse {
+    pub address: String,
+    pub world_id: String,
+    pub action: String,
+    pub first: bool,
+    pub xp_awarded: u64,
+    pub total_xp: u64,
+    pub level: String,
+    pub leveled_up: bool,
+}
+
+/// POST /api/v1/oasis/player/:address/xp
+async fn award_xp(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    Path(address): Path<String>,
+    Json(req): Json<AwardXpRequest>,
+) -> impl IntoResponse {
+    let address = match identity.require_address(&address) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut player = match state.db.get_or_create_player(&address) {
+        Ok(p) => p,
+        Err(e) => {
+            state
+                .metrics
+                .errors_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<()>::error(&e.to_string())),
+            )
+                .into_response();
+        }
+    };
+
+    // Build XP source from request
+    let amount = req.amount.unwrap_or(10);
+    let source = match req.source.as_str() {
+        "block_mined" => XpSource::BlockMined {
+            block_height: 0,
+            shares: amount,
+        },
+        "meditation" => XpSource::Meditation {
+            duration_minutes: amount as u32,
+        },
+        "tithe" => XpSource::Tithe {
+            category: "general".to_string(),
+            amount,
+        },
+        "guild_quest" => XpSource::GuildQuest {
+            quest_id: "quest-0".to_string(),
+        },
+        "referral" => XpSource::Referral {
+            referred_address: "unknown".to_string(),
+        },
+        _ => XpSource::BlockMined {
+            block_height: 0,
+            shares: amount.min(100),
+        },
+    };
+
+    let award = state
+        .xp_sys
+        .award(player.total_xp, player.level, &source, player.daily_xp);
+
+    player.total_xp = award.new_total_xp;
+    player.daily_xp += award.actual_amount;
+    player.level = award.new_level;
+    // Update daily streak on every XP award (marks player as active)
+    player.touch();
+
+    if let Err(e) = state.db.save_player(&player) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response();
+    }
+
+    let resp = AwardXpResponse {
+        address: address.clone(),
+        xp_awarded: award.actual_amount,
+        total_xp: award.new_total_xp,
+        level: award.new_level.name().to_string(),
+        leveled_up: award.leveled_up,
+    };
+    state
+        .metrics
+        .xp_awards_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // Broadcast XP award to WebSocket subscribers
+    if let Some(ref hub) = state.ws_hub {
+        hub.broadcast(crate::websocket::WsEvent::XpAward {
+            address: address.clone(),
+            amount: award.actual_amount,
+            total_xp: award.new_total_xp,
+        });
+        // Broadcast LevelUp if the player leveled up
+        if award.leveled_up {
+            hub.broadcast(crate::websocket::WsEvent::LevelUp {
+                address,
+                new_level: award.new_level as u32,
+                level_name: resp.level.clone(),
+            });
+        }
+    }
+
+    (StatusCode::OK, Json(ApiResponse::ok(resp))).into_response()
+}
+
+/// Helper to apply a world scan or approach and persist the player.
+fn apply_world_action(
+    player: &mut Player,
+    world_id: &str,
+    requested_xp: u64,
+    action: &str,
+    xp_sys: &XpSystem,
+) -> (u64, bool, bool) {
+    let xp = requested_xp.min(MAX_WORLD_XP);
+    let first = match action {
+        "scan" => player.record_world_scan(world_id),
+        "approach" => player.record_world_approach(world_id),
+        "discover" => player.record_world_discovery(world_id),
+        _ => false,
+    };
+
+    let source = match action {
+        "scan" => XpSource::WorldScan {
+            world_id: world_id.to_string(),
+            xp,
+        },
+        "discover" => XpSource::WorldDiscovery {
+            world_id: world_id.to_string(),
+            xp,
+        },
+        _ => XpSource::WorldApproach {
+            world_id: world_id.to_string(),
+            xp,
+        },
+    };
+
+    let award = xp_sys.award(player.total_xp, player.level, &source, player.daily_xp);
+    player.total_xp = award.new_total_xp;
+    player.daily_xp += award.actual_amount;
+    player.level = award.new_level;
+    player.touch();
+    (award.actual_amount, first, award.leveled_up)
+}
+
+/// Worlds declaring `requiredPass` demand a valid ZION Archive Pass code.
+/// Resolution order: `x-zion-pass` header, then `req.pass` body field.
+/// Returns `Some(403)` when the world is gated and the code is missing or
+/// invalid — `None` lets the action proceed.
+fn world_pass_denied(
+    state: &OasisState,
+    world_id: &str,
+    headers: &HeaderMap,
+    body_pass: Option<&str>,
+) -> Option<axum::response::Response> {
+    let world = state.worlds.get(world_id)?;
+    if world.required_pass.as_deref() != Some("archive") {
+        return None;
+    }
+    let code = headers
+        .get("x-zion-pass")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| body_pass.map(str::to_string));
+    match code {
+        Some(c) if crate::pass_store::is_valid_market_code(&c) => None,
+        _ => Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(ApiResponse::<()>::error("pass_required")),
+            )
+                .into_response(),
+        ),
+    }
+}
+
+/// POST /api/v1/oasis/pass/verify — `{code}` → `{valid}`.
+/// Public oracle so clients can pre-check a ZION Archive Pass before
+/// attempting a gated world action (mirrors the website's
+/// /api/archive/verify; the daemon validates against the local store).
+#[derive(Debug, Deserialize)]
+struct PassVerifyRequest {
+    code: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PassVerifyResponse {
+    valid: bool,
+}
+
+async fn pass_verify(Json(req): Json<PassVerifyRequest>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(ApiResponse::ok(PassVerifyResponse {
+            valid: crate::pass_store::is_valid_market_code(&req.code),
+        })),
+    )
+        .into_response()
+}
+
+/// POST /api/v1/oasis/player/:address/worlds/:id/scan
+async fn scan_world(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    headers: HeaderMap,
+    Path((address, world_id)): Path<(String, String)>,
+    Json(req): Json<WorldActionRequest>,
+) -> impl IntoResponse {
+    let address = match identity.require_address(&address) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    if let Some(resp) = world_pass_denied(&state, &world_id, &headers, req.pass.as_deref()) {
+        return resp;
+    }
+
+    let mut player = match state.db.get_or_create_player(&address) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<()>::error(&e.to_string())),
+            )
+                .into_response();
+        }
+    };
+
+    let xp = req.xp.unwrap_or(100);
+    let (xp_awarded, first, leveled_up) =
+        apply_world_action(&mut player, &world_id, xp, "scan", &state.xp_sys);
+
+    if let Err(e) = state.db.save_player(&player) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response();
+    }
+
+    let resp = WorldActionResponse {
+        address: address.clone(),
+        world_id: world_id.clone(),
+        action: "scan".to_string(),
+        first,
+        xp_awarded,
+        total_xp: player.total_xp,
+        level: player.level.name().to_string(),
+        leveled_up,
+    };
+
+    if let Some(ref hub) = state.ws_hub {
+        hub.broadcast(crate::websocket::WsEvent::XpAward {
+            address: address.clone(),
+            amount: xp_awarded,
+            total_xp: player.total_xp,
+        });
+        if let Some(world) = state.worlds.get(&world_id) {
+            hub.broadcast(crate::websocket::WsEvent::WorldScan {
+                address: address.clone(),
+                world_id: world_id.clone(),
+                world_name: world.name.clone(),
+                first,
+                xp_awarded,
+            });
+        }
+    }
+
+    (StatusCode::OK, Json(ApiResponse::ok(resp))).into_response()
+}
+
+/// POST /api/v1/oasis/player/:address/worlds/:id/approach
+async fn approach_world(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    headers: HeaderMap,
+    Path((address, world_id)): Path<(String, String)>,
+    Json(req): Json<WorldActionRequest>,
+) -> impl IntoResponse {
+    let address = match identity.require_address(&address) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    if let Some(resp) = world_pass_denied(&state, &world_id, &headers, req.pass.as_deref()) {
+        return resp;
+    }
+
+    let mut player = match state.db.get_or_create_player(&address) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<()>::error(&e.to_string())),
+            )
+                .into_response();
+        }
+    };
+
+    let xp = req.xp.unwrap_or(25);
+    let (xp_awarded, first, leveled_up) =
+        apply_world_action(&mut player, &world_id, xp, "approach", &state.xp_sys);
+
+    if let Err(e) = state.db.save_player(&player) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response();
+    }
+
+    let resp = WorldActionResponse {
+        address: address.clone(),
+        world_id: world_id.clone(),
+        action: "approach".to_string(),
+        first,
+        xp_awarded,
+        total_xp: player.total_xp,
+        level: player.level.name().to_string(),
+        leveled_up,
+    };
+
+    if let Some(ref hub) = state.ws_hub {
+        hub.broadcast(crate::websocket::WsEvent::XpAward {
+            address: address.clone(),
+            amount: xp_awarded,
+            total_xp: player.total_xp,
+        });
+        if let Some(world) = state.worlds.get(&world_id) {
+            hub.broadcast(crate::websocket::WsEvent::WorldApproach {
+                address: address.clone(),
+                world_id: world_id.clone(),
+                world_name: world.name.clone(),
+                first,
+                xp_awarded,
+            });
+        }
+    }
+
+    (StatusCode::OK, Json(ApiResponse::ok(resp))).into_response()
+}
+
+/// POST /api/v1/oasis/player/:address/worlds/:id/discover
+///
+/// Lightweight world-discovery ping — the client calls this the first time a
+/// world is revealed/selected so discovery state persists on the player record
+/// (ZIS-linked via address) and can be hydrated on other devices.
+async fn discover_world(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    headers: HeaderMap,
+    Path((address, world_id)): Path<(String, String)>,
+    Json(req): Json<WorldActionRequest>,
+) -> impl IntoResponse {
+    let address = match identity.require_address(&address) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    if let Some(resp) = world_pass_denied(&state, &world_id, &headers, req.pass.as_deref()) {
+        return resp;
+    }
+
+    let mut player = match state.db.get_or_create_player(&address) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<()>::error(&e.to_string())),
+            )
+                .into_response();
+        }
+    };
+
+    let xp = req.xp.unwrap_or(10);
+    let (xp_awarded, first, leveled_up) =
+        apply_world_action(&mut player, &world_id, xp, "discover", &state.xp_sys);
+
+    if let Err(e) = state.db.save_player(&player) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response();
+    }
+
+    let resp = WorldActionResponse {
+        address: address.clone(),
+        world_id: world_id.clone(),
+        action: "discover".to_string(),
+        first,
+        xp_awarded,
+        total_xp: player.total_xp,
+        level: player.level.name().to_string(),
+        leveled_up,
+    };
+
+    if let Some(ref hub) = state.ws_hub {
+        hub.broadcast(crate::websocket::WsEvent::XpAward {
+            address: address.clone(),
+            amount: xp_awarded,
+            total_xp: player.total_xp,
+        });
+    }
+
+    (StatusCode::OK, Json(ApiResponse::ok(resp))).into_response()
+}
+
+/// Response for a Golden Egg clue discovered on a world.
+#[derive(Debug, Serialize)]
+pub struct WorldClueResponse {
+    pub address: String,
+    pub world_id: String,
+    pub clue_id: u32,
+    pub new: bool,
+    pub total_clues: u32,
+}
+
+/// POST /api/v1/oasis/player/:address/worlds/:id/clue
+async fn discover_world_clue(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    headers: HeaderMap,
+    Path((address, world_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let address = match identity.require_address(&address) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    if let Some(resp) = world_pass_denied(&state, &world_id, &headers, None) {
+        return resp;
+    }
+
+    let world = match state.worlds.get(&world_id) {
+        Some(w) => w,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ApiResponse::<()>::error("world not found")),
+            )
+                .into_response();
+        }
+    };
+
+    let clue_id = match world.golden_egg_clue {
+        Some(id) => id,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<()>::error("world has no golden egg clue")),
+            )
+                .into_response();
+        }
+    };
+
+    let category = world.category.clone();
+
+    // Record clue discovery idempotently by comparing counts before/after.
+    let before = state.db.get_clue_count(&address).unwrap_or(0);
+    if let Err(e) = state.db.save_clue_discovery(&address, clue_id, &category) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response();
+    }
+    let after = state.db.get_clue_count(&address).unwrap_or(0);
+    let new = after > before;
+    let total_clues = after;
+
+    if let Some(ref hub) = state.ws_hub {
+        hub.broadcast(crate::websocket::WsEvent::ClueDiscovered {
+            address: address.clone(),
+            clue_id,
+            category: category.clone(),
+        });
+    }
+
+    let resp = WorldClueResponse {
+        address: address.clone(),
+        world_id: world_id.clone(),
+        clue_id,
+        new,
+        total_clues,
+    };
+
+    (StatusCode::OK, Json(ApiResponse::ok(resp))).into_response()
+}
+
+/// GET /api/v1/oasis/worlds
+async fn list_worlds(State(state): State<OasisState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(ApiResponse::ok(state.worlds.all()))).into_response()
+}
+
+/// GET /api/v1/oasis/worlds/:id
+async fn get_world(State(state): State<OasisState>, Path(id): Path<String>) -> impl IntoResponse {
+    match state.worlds.get(&id) {
+        Some(world) => (StatusCode::OK, Json(ApiResponse::ok(world))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ApiResponse::<()>::error("world not found")),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/v1/oasis/leaderboard
+async fn leaderboard(State(state): State<OasisState>) -> impl IntoResponse {
+    match state.db.top_players(100) {
+        Ok(entries) => (StatusCode::OK, Json(ApiResponse::ok(entries))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+/// Request for POST /api/v1/oasis/guild
+#[derive(Debug, Deserialize)]
+pub struct CreateGuildRequest {
+    pub name: String,
+    /// Claimed founder address; must be owned by the authenticated identity.
+    pub founder: String,
+    pub description: Option<String>,
+}
+
+/// POST /api/v1/oasis/guild
+async fn create_guild(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    Json(req): Json<CreateGuildRequest>,
+) -> impl IntoResponse {
+    let founder = match identity.require_address(&req.founder) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Check founder XP requirement (Mental level = 5000 XP)
+    match state.db.get_player(&founder) {
+        Ok(Some(player)) if player.total_xp < crate::guild::MIN_LEVEL_CREATE => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiResponse::<()>::error(
+                    "Insufficient level to create a guild (requires Mental level, 5000 XP)",
+                )),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<()>::error(&e.to_string())),
+            )
+                .into_response();
+        }
+        _ => {}
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut guild = Guild::new(id, req.name, founder);
+    if let Some(desc) = req.description {
+        guild.description = desc;
+    }
+
+    if let Err(e) = state.db.save_guild(&guild) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response();
+    }
+
+    state
+        .metrics
+        .guild_creations_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Broadcast guild creation
+    if let Some(ref hub) = state.ws_hub {
+        hub.broadcast(crate::websocket::WsEvent::GuildCreate {
+            guild_id: guild.id.clone(),
+            name: guild.name.clone(),
+        });
+    }
+    (StatusCode::CREATED, Json(ApiResponse::ok(guild))).into_response()
+}
+
+/// GET /api/v1/oasis/guild/:id
+async fn get_guild(State(state): State<OasisState>, Path(id): Path<String>) -> impl IntoResponse {
+    match state.db.get_guild(&id) {
+        Ok(Some(guild)) => (StatusCode::OK, Json(ApiResponse::ok(guild))).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(ApiResponse::<()>::error("Guild not found")),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/v1/oasis/guilds
+async fn list_guilds(State(state): State<OasisState>) -> impl IntoResponse {
+    match state.db.list_guilds(1000) {
+        Ok(guilds) if !guilds.is_empty() => {
+            (StatusCode::OK, Json(ApiResponse::ok(guilds))).into_response()
+        }
+        _ => {
+            let mut demo1 = Guild::new(
+                "demo-guild-1".into(),
+                "Star Forgers".into(),
+                "zion1demo".into(),
+            );
+            demo1.description = "Forging unity in the Celestial Mountains.".into();
+            let mut demo2 = Guild::new(
+                "demo-guild-2".into(),
+                "Quantum Monks".into(),
+                "zion1seeker".into(),
+            );
+            demo2.description = "Meditation and mining in the Crystal Caves.".into();
+            let demo = vec![demo1, demo2];
+            (StatusCode::OK, Json(ApiResponse::ok(demo))).into_response()
+        }
+    }
+}
+
+/// Request for POST /api/v1/oasis/guild/:id/join
+#[derive(Debug, Deserialize)]
+pub struct JoinGuildRequest {
+    /// Claimed player address; must be owned by the authenticated identity.
+    pub address: String,
+}
+
+/// POST /api/v1/oasis/guild/:id/join
+async fn join_guild(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    Path(id): Path<String>,
+    Json(req): Json<JoinGuildRequest>,
+) -> impl IntoResponse {
+    let address = match identity.require_address(&req.address) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut guild = match state.db.get_guild(&id) {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ApiResponse::<()>::error("Guild not found")),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<()>::error(&e.to_string())),
+            )
+                .into_response()
+        }
+    };
+
+    // Check player XP for Emotional level
+    match state.db.get_player(&address) {
+        Ok(Some(player)) if player.total_xp < crate::guild::MIN_LEVEL_JOIN => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ApiResponse::<()>::error(
+                    "Insufficient level to join a guild (requires Emotional level, 1000 XP)",
+                )),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<()>::error(&e.to_string())),
+            )
+                .into_response();
+        }
+        _ => {}
+    }
+
+    if let Err(e) = guild.add_member(&address) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response();
+    }
+
+    // Update player's guild_id
+    if let Ok(mut player) = state.db.get_or_create_player(&address) {
+        player.guild_id = Some(id.clone());
+        let _ = state.db.save_player(&player);
+    }
+
+    if let Err(e) = state.db.save_guild(&guild) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response();
+    }
+
+    state
+        .metrics
+        .guild_joins_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Broadcast guild join to WebSocket subscribers
+    if let Some(ref hub) = state.ws_hub {
+        hub.broadcast(crate::websocket::WsEvent::GuildJoin {
+            guild_id: id.clone(),
+            address: address.clone(),
+        });
+    }
+    (StatusCode::OK, Json(ApiResponse::ok(guild))).into_response()
+}
+
+/// GET /api/v1/oasis/map
+async fn territory_map(State(state): State<OasisState>) -> impl IntoResponse {
+    let mut map = TerritoryMap::genesis_map();
+    // Apply marketplace-reported ownership overrides on top of the genesis map.
+    if let Ok(overrides) = state.db.list_territory_overrides() {
+        for (key, controller, updated_at) in overrides {
+            if let Some(t) = map.get_mut(&key) {
+                t.controller = Some(controller);
+                if t.claimed_at.is_none() {
+                    t.claimed_at = Some(updated_at.max(0) as u64);
+                }
+            }
+        }
+    }
+    Json(ApiResponse::ok(map))
+}
+
+/// GET /api/v1/oasis/anchor/latest — latest built anchor snapshot.
+/// Returns `data: null` until the first anchor is built. `pending_submit`
+/// stays true until the operator-gated submit leg lands an L1 tx.
+async fn anchor_latest(State(state): State<OasisState>) -> impl IntoResponse {
+    match anchor::anchor_status(&state.db) {
+        Ok(status) => Json(ApiResponse::ok(status)),
+        Err(e) => Json(ApiResponse {
+            success: false,
+            data: None,
+            error: Some(e.to_string()),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        }),
+    }
+}
+
+// ── Market → OASIS reverse-sync webhooks ────────────────────────────────────
+//
+// The market app POSTs marketplace events here
+// (`apps/market/src/app/api/oasis/reverse-sync/route.ts` via
+// `apps/market/src/lib/oasis-api.ts`). Auth = shared secret in the
+// `x-oasis-webhook-secret` header, configured via `OASIS_WEBHOOK_SECRET`
+// on both services. When unset, webhooks return 503 (disabled).
+// Every event is deduplicated by `market_events.event_key` so retries /
+// double-submits are idempotent.
+
+fn check_webhook_secret(state: &OasisState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let expected = match &state.webhook_secret {
+        Some(s) => s,
+        None => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    };
+    let ok = headers
+        .get("x-oasis-webhook-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == expected)
+        .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+fn webhook_err(e: crate::error::OasisError) -> (StatusCode, Json<ApiResponse<()>>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ApiResponse::error(&e.to_string())),
+    )
+}
+
+/// POST /api/v1/oasis/market/sale — marketplace sale completed.
+/// Awards XP to the buyer and records the event.
+async fn market_sale_webhook(
+    State(state): State<OasisState>,
+    headers: HeaderMap,
+    Json(ev): Json<MarketSaleEvent>,
+) -> impl IntoResponse {
+    if let Err(code) = check_webhook_secret(&state, &headers) {
+        return (code, Json(ApiResponse::<()>::error("unauthorized"))).into_response();
+    }
+    let key = ev.tx_hash.clone().unwrap_or_else(|| {
+        format!(
+            "sale:{}:{}:{}:{}:{}",
+            ev.contract_address, ev.token_id, ev.buyer_address, ev.seller_address, ev.price
+        )
+    });
+    let key = format!("sale:{key}");
+    let payload = serde_json::to_string(&ev).unwrap_or_default();
+    match state.db.try_record_market_event(&key, "sale", &payload) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Json(ApiResponse::ok(MarketWebhookResponse {
+                updated: false,
+                awarded: false,
+                xp_gained: 0,
+                message: "duplicate event ignored".to_string(),
+            }))
+            .into_response();
+        }
+        Err(e) => return webhook_err(e).into_response(),
+    }
+
+    // Award XP to the buyer for the purchase.
+    let mut player = match state.db.get_or_create_player(&ev.buyer_address) {
+        Ok(p) => p,
+        Err(e) => return webhook_err(e).into_response(),
+    };
+    let award = state.xp_sys.award(
+        player.total_xp,
+        player.level,
+        &XpSource::MarketplaceSale,
+        player.daily_xp,
+    );
+    player.total_xp = award.new_total_xp;
+    player.daily_xp += award.actual_amount;
+    player.level = award.new_level;
+    player.touch();
+    if let Err(e) = state.db.save_player(&player) {
+        return webhook_err(e).into_response();
+    }
+
+    Json(ApiResponse::ok(MarketWebhookResponse {
+        updated: true,
+        awarded: true,
+        xp_gained: award.actual_amount,
+        message: format!("sale recorded, +{} XP to buyer", award.actual_amount),
+    }))
+    .into_response()
+}
+
+/// POST /api/v1/oasis/market/listing — new marketplace listing for an
+/// OASIS artifact. Recorded for audit; listing state lives on the market
+/// side, so this is acknowledge-only.
+async fn market_listing_webhook(
+    State(state): State<OasisState>,
+    headers: HeaderMap,
+    Json(ev): Json<MarketListingEvent>,
+) -> impl IntoResponse {
+    if let Err(code) = check_webhook_secret(&state, &headers) {
+        return (code, Json(ApiResponse::<()>::error("unauthorized"))).into_response();
+    }
+    let key = format!(
+        "listing:{}:{}:{}:{}",
+        ev.contract_address, ev.token_id, ev.seller_address, ev.price
+    );
+    let payload = serde_json::to_string(&ev).unwrap_or_default();
+    match state.db.try_record_market_event(&key, "listing", &payload) {
+        Ok(true) => Json(ApiResponse::ok(MarketWebhookResponse {
+            updated: true,
+            awarded: false,
+            xp_gained: 0,
+            message: "listing recorded".to_string(),
+        }))
+        .into_response(),
+        Ok(false) => Json(ApiResponse::ok(MarketWebhookResponse {
+            updated: false,
+            awarded: false,
+            xp_gained: 0,
+            message: "duplicate event ignored".to_string(),
+        }))
+        .into_response(),
+        Err(e) => webhook_err(e).into_response(),
+    }
+}
+
+/// POST /api/v1/oasis/territory/transfer — territory NFT transferred.
+/// Stores a controller override merged into `/api/v1/oasis/map`.
+async fn territory_transfer_webhook(
+    State(state): State<OasisState>,
+    headers: HeaderMap,
+    Json(ev): Json<TerritoryTransferEvent>,
+) -> impl IntoResponse {
+    if let Err(code) = check_webhook_secret(&state, &headers) {
+        return (code, Json(ApiResponse::<()>::error("unauthorized"))).into_response();
+    }
+    let key = format!(
+        "terr:{}:{}:{}",
+        ev.territory_id,
+        ev.new_controller,
+        ev.tx_hash.clone().unwrap_or_default()
+    );
+    let payload = serde_json::to_string(&ev).unwrap_or_default();
+    match state
+        .db
+        .try_record_market_event(&key, "territory_transfer", &payload)
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return Json(ApiResponse::ok(MarketWebhookResponse {
+                updated: false,
+                awarded: false,
+                xp_gained: 0,
+                message: "duplicate event ignored".to_string(),
+            }))
+            .into_response();
+        }
+        Err(e) => return webhook_err(e).into_response(),
+    }
+    if let Err(e) = state
+        .db
+        .save_territory_override(&ev.territory_id, &ev.new_controller)
+    {
+        return webhook_err(e).into_response();
+    }
+    Json(ApiResponse::ok(MarketWebhookResponse {
+        updated: true,
+        awarded: false,
+        xp_gained: 0,
+        message: format!("territory {} → {}", ev.territory_id, ev.new_controller),
+    }))
+    .into_response()
+}
+
+/// POST /api/v1/oasis/golden-egg/claim — golden egg prize claimed on market.
+/// Recorded for audit / future prize reconciliation.
+async fn golden_egg_claim_webhook(
+    State(state): State<OasisState>,
+    headers: HeaderMap,
+    Json(ev): Json<GoldenEggClaimEvent>,
+) -> impl IntoResponse {
+    if let Err(code) = check_webhook_secret(&state, &headers) {
+        return (code, Json(ApiResponse::<()>::error("unauthorized"))).into_response();
+    }
+    let key = format!(
+        "egg:{}:{}:{}",
+        ev.buyer_address,
+        ev.tier_rank,
+        ev.tx_hash.clone().unwrap_or_default()
+    );
+    let payload = serde_json::to_string(&ev).unwrap_or_default();
+    match state
+        .db
+        .try_record_market_event(&key, "golden_egg_claim", &payload)
+    {
+        Ok(true) => Json(ApiResponse::ok(MarketWebhookResponse {
+            updated: true,
+            awarded: false,
+            xp_gained: 0,
+            message: format!("golden egg tier {} claim recorded", ev.tier_rank),
+        }))
+        .into_response(),
+        Ok(false) => Json(ApiResponse::ok(MarketWebhookResponse {
+            updated: false,
+            awarded: false,
+            xp_gained: 0,
+            message: "duplicate event ignored".to_string(),
+        }))
+        .into_response(),
+        Err(e) => webhook_err(e).into_response(),
+    }
+}
+
+/// POST /api/v1/oasis/avatar/mint — avatar NFT minted/purchased.
+/// Recorded for audit; avatar defs are static, ownership lives on-chain.
+async fn avatar_mint_webhook(
+    State(state): State<OasisState>,
+    headers: HeaderMap,
+    Json(ev): Json<AvatarMintEvent>,
+) -> impl IntoResponse {
+    if let Err(code) = check_webhook_secret(&state, &headers) {
+        return (code, Json(ApiResponse::<()>::error("unauthorized"))).into_response();
+    }
+    let key = format!(
+        "avatar:{}:{}:{}",
+        ev.avatar_id,
+        ev.owner,
+        ev.tx_hash.clone().unwrap_or_default()
+    );
+    let payload = serde_json::to_string(&ev).unwrap_or_default();
+    match state
+        .db
+        .try_record_market_event(&key, "avatar_mint", &payload)
+    {
+        Ok(true) => Json(ApiResponse::ok(MarketWebhookResponse {
+            updated: true,
+            awarded: false,
+            xp_gained: 0,
+            message: format!("avatar {} mint recorded for {}", ev.avatar_id, ev.owner),
+        }))
+        .into_response(),
+        Ok(false) => Json(ApiResponse::ok(MarketWebhookResponse {
+            updated: false,
+            awarded: false,
+            xp_gained: 0,
+            message: "duplicate event ignored".to_string(),
+        }))
+        .into_response(),
+        Err(e) => webhook_err(e).into_response(),
+    }
+}
+
+/// GET /api/v1/oasis/rewards/pools
+async fn reward_pools() -> impl IntoResponse {
+    #[derive(Serialize)]
+    struct PoolsResponse {
+        pools: Vec<RewardPool>,
+        total_allocated: u64,
+        total_distributed: u64,
+    }
+
+    let pools: Vec<RewardPool> = RewardSlot::all().into_iter().map(RewardPool::new).collect();
+    let total_allocated: u64 = pools.iter().map(|p| p.total).sum();
+    let total_distributed: u64 = pools.iter().map(|p| p.distributed).sum();
+    let resp = PoolsResponse {
+        pools,
+        total_allocated,
+        total_distributed,
+    };
+    Json(ApiResponse::ok(resp))
+}
+
+// ── Top 100 Leaderboard ───────────────────────────────────────────────────────
+
+/// GET /api/v1/oasis/leaderboard/top100
+async fn top_100_leaderboard(State(state): State<OasisState>) -> impl IntoResponse {
+    match state.db.top_players(100) {
+        Ok(entries) => (StatusCode::OK, Json(ApiResponse::ok(entries))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+// ── Golden Egg ──────────────────────────────────────────────────────────────────
+
+use crate::golden_egg::GoldenEggProgress;
+use crate::prize_tiers::PrizeConfig;
+use crate::raid_team::RaidTeam;
+
+/// GET /api/v1/oasis/golden-egg/progress/:address
+async fn golden_egg_progress(Path(address): Path<String>) -> impl IntoResponse {
+    let progress = GoldenEggProgress::new(address);
+    Json(ApiResponse::ok(progress))
+}
+
+/// GET /api/v1/oasis/golden-egg/leaderboard
+async fn golden_egg_leaderboard() -> impl IntoResponse {
+    // Placeholder - will be wired to DB in future iteration
+    let leaderboard: Vec<GoldenEggProgress> = Vec::new();
+    Json(ApiResponse::ok(leaderboard))
+}
+
+/// GET /api/v1/oasis/prize-tiers
+async fn prize_tiers() -> impl IntoResponse {
+    let config = PrizeConfig::from_embedded_json();
+    Json(ApiResponse::ok(config))
+}
+
+// ── Raid Team ───────────────────────────────────────────────────────────────────
+
+/// Request for POST /api/v1/oasis/raid-team
+#[derive(Debug, Deserialize)]
+pub struct CreateRaidRequest {
+    pub name: String,
+    /// Claimed leader address; must be owned by the authenticated identity.
+    pub leader_address: String,
+}
+
+/// POST /api/v1/oasis/raid-team
+async fn create_raid_team(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    Json(req): Json<CreateRaidRequest>,
+) -> impl IntoResponse {
+    let leader_address = match identity.require_address(&req.leader_address) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = uuid::Uuid::new_v4().to_string();
+    let raid = RaidTeam::new(id.clone(), req.name.clone(), leader_address.clone());
+    state
+        .metrics
+        .raid_team_creations_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Broadcast raid team creation to WebSocket subscribers
+    if let Some(ref hub) = state.ws_hub {
+        hub.broadcast(crate::websocket::WsEvent::RaidTeamCreate {
+            raid_team_id: id,
+            leader: leader_address,
+        });
+    }
+    (StatusCode::CREATED, Json(ApiResponse::ok(raid))).into_response()
+}
+
+/// GET /api/v1/oasis/raid-team/:id
+async fn get_raid_team(Path(id): Path<String>) -> impl IntoResponse {
+    // Placeholder - returns not found
+    (
+        StatusCode::NOT_FOUND,
+        Json(ApiResponse::<()>::error(&format!(
+            "Raid team {} not found",
+            id
+        ))),
+    )
+        .into_response()
+}
+
+/// Request for POST /api/v1/oasis/raid-team/:id/join
+#[derive(Debug, Deserialize)]
+pub struct JoinRaidRequest {
+    /// Claimed player address; must be owned by the authenticated identity.
+    pub address: String,
+    pub consciousness_level: u8,
+    pub role: String,
+}
+
+/// POST /api/v1/oasis/raid-team/:id/join
+async fn join_raid_team(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    Path(id): Path<String>,
+    Json(req): Json<JoinRaidRequest>,
+) -> impl IntoResponse {
+    let address = match identity.require_address(&req.address) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Broadcast raid team join to WebSocket subscribers
+    if let Some(ref hub) = state.ws_hub {
+        hub.broadcast(crate::websocket::WsEvent::RaidTeamJoin {
+            raid_team_id: id.clone(),
+            address,
+        });
+    }
+    (
+        StatusCode::OK,
+        Json(ApiResponse::ok(format!(
+            "Join request for raid {} received",
+            id
+        ))),
+    )
+        .into_response()
+}
+
+/// GET /api/v1/oasis/raid-leaderboard
+async fn raid_leaderboard() -> impl IntoResponse {
+    let leaderboard: Vec<&str> = Vec::new();
+    Json(ApiResponse::ok(leaderboard))
+}
+
+// ── Quests ────────────────────────────────────────────────────────────────────
+
+/// GET /api/v1/oasis/quests
+async fn list_quests(State(state): State<OasisState>) -> impl IntoResponse {
+    Json(ApiResponse::ok(state.quest_mgr.registry.all().to_vec()))
+}
+
+/// GET /api/v1/oasis/player/:address/quests
+async fn player_quests(
+    State(state): State<OasisState>,
+    Path(address): Path<String>,
+) -> impl IntoResponse {
+    match state.quest_mgr.player_progress(&state.db, &address) {
+        Ok(progress) => (StatusCode::OK, Json(ApiResponse::ok(progress))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/v1/oasis/player/:address/quests/:quest_id/complete
+async fn complete_quest(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    Path((address, quest_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let address = match identity.require_address(&address) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let def = match state.quest_mgr.registry.get(&quest_id) {
+        Some(d) => d.clone(),
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ApiResponse::<()>::error("quest not found")),
+            )
+                .into_response();
+        }
+    };
+
+    let mut player = match state.db.get_or_create_player(&address) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiResponse::<()>::error(&e.to_string())),
+            )
+                .into_response()
+        }
+    };
+
+    match state
+        .quest_mgr
+        .complete_quest(&state.db, &address, &quest_id)
+    {
+        Ok(progress) => {
+            // Award XP via the standard XP system
+            let source = XpSource::AvatarQuest {
+                quest_id: quest_id.clone(),
+                avatar_id: def.avatar_id,
+            };
+            let award = state
+                .xp_sys
+                .award(player.total_xp, player.level, &source, player.daily_xp);
+            player.total_xp = award.new_total_xp;
+            player.daily_xp += award.actual_amount;
+            player.level = award.new_level;
+            if let Err(e) = state.db.save_player(&player) {
+                tracing::warn!("Quest XP save failed: {}", e);
+            }
+            state
+                .metrics
+                .quest_completions_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Broadcast quest completion
+            if let Some(ref hub) = state.ws_hub {
+                hub.broadcast(crate::websocket::WsEvent::QuestComplete { address, quest_id });
+            }
+            (StatusCode::OK, Json(ApiResponse::ok(progress))).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+// ── Avatars ───────────────────────────────────────────────────────────────────
+
+/// GET /api/v1/oasis/avatars?ray=Blue&min_cl=4&rarity=Epic
+async fn list_avatars(
+    State(state): State<OasisState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ray = params.get("ray").map(|s| s.as_str());
+    let min_cl = params.get("min_cl").and_then(|s| s.parse::<u8>().ok());
+    let rarity = params.get("rarity").map(|s| s.as_str());
+    let filtered = state.quest_mgr.registry.filter_avatars(ray, min_cl, rarity);
+    (StatusCode::OK, Json(ApiResponse::ok(filtered))).into_response()
+}
+
+/// GET /api/v1/oasis/avatars/:id
+async fn get_avatar(State(state): State<OasisState>, Path(id): Path<u16>) -> impl IntoResponse {
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match state.quest_mgr.registry.get_avatar(id) {
+        Some(avatar) => (StatusCode::OK, Json(ApiResponse::ok(avatar))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(ApiResponse::<()>::error("avatar not found")),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/v1/oasis/avatars/:id/quests
+async fn avatar_quests(State(state): State<OasisState>, Path(id): Path<u16>) -> impl IntoResponse {
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let quests = state.quest_mgr.registry.by_avatar(id);
+    (StatusCode::OK, Json(ApiResponse::ok(quests))).into_response()
+}
+
+// ── Combat ────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct CombatRequest {
+    pub action: String,
+    /// Claimed attacker address; must be owned by the authenticated identity.
+    pub attacker_address: String,
+    /// The defender is a target, not the identity performing the action.
+    pub defender_address: String,
+    pub attacker_level: u8,
+    pub defender_level: u8,
+    pub base_damage: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CombatResponse {
+    pub damage_dealt: u32,
+    pub healing_done: u32,
+    pub energy_cost: u32,
+}
+
+/// POST /api/v1/oasis/combat/resolve
+async fn resolve_combat(
+    State(state): State<OasisState>,
+    Extension(identity): Extension<ResolvedIdentity>,
+    Json(req): Json<CombatRequest>,
+) -> impl IntoResponse {
+    let attacker_address = match identity.require_address(&req.attacker_address) {
+        Ok(address) => address,
+        Err(error) => return error.into_response(),
+    };
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let action_type = match req.action.as_str() {
+        "strike" => ActionType::Strike,
+        "meditate" => ActionType::Meditate,
+        "soul_shield" => ActionType::SoulShield,
+        "dharma_blast" => ActionType::DharmaBlast,
+        "cosmic_ray" => ActionType::CosmicRay,
+        "unity_pulse" => ActionType::UnityPulse,
+        "keter_beam" => ActionType::KeterBeam,
+        _ => ActionType::Strike,
+    };
+
+    let attacker_level = match req.attacker_level {
+        1 => crate::consciousness::ConsciousnessLevel::Physical,
+        2 => crate::consciousness::ConsciousnessLevel::Emotional,
+        3 => crate::consciousness::ConsciousnessLevel::Mental,
+        4 => crate::consciousness::ConsciousnessLevel::Intuitional,
+        5 => crate::consciousness::ConsciousnessLevel::Spiritual,
+        6 => crate::consciousness::ConsciousnessLevel::Cosmic,
+        7 => crate::consciousness::ConsciousnessLevel::Divine,
+        8 => crate::consciousness::ConsciousnessLevel::Unity,
+        9 => crate::consciousness::ConsciousnessLevel::OnTheStar,
+        _ => crate::consciousness::ConsciousnessLevel::Physical,
+    };
+
+    let defender_level = match req.defender_level {
+        1 => crate::consciousness::ConsciousnessLevel::Physical,
+        2 => crate::consciousness::ConsciousnessLevel::Emotional,
+        3 => crate::consciousness::ConsciousnessLevel::Mental,
+        4 => crate::consciousness::ConsciousnessLevel::Intuitional,
+        5 => crate::consciousness::ConsciousnessLevel::Spiritual,
+        6 => crate::consciousness::ConsciousnessLevel::Cosmic,
+        7 => crate::consciousness::ConsciousnessLevel::Divine,
+        8 => crate::consciousness::ConsciousnessLevel::Unity,
+        9 => crate::consciousness::ConsciousnessLevel::OnTheStar,
+        _ => crate::consciousness::ConsciousnessLevel::Physical,
+    };
+
+    let action = CombatAction {
+        action_type: action_type.clone(),
+        attacker_level,
+        defender_level,
+        base_damage: req.base_damage,
+    };
+
+    let mut attacker = Combatant {
+        address: attacker_address.clone(),
+        display_name: "Attacker".into(),
+        level: attacker_level,
+        current_hp: CombatEngine::base_hp(attacker_level),
+        max_hp: CombatEngine::base_hp(attacker_level),
+        energy: CombatEngine::base_energy(attacker_level),
+    };
+
+    let mut defender = Combatant {
+        address: "defender".into(),
+        display_name: "Defender".into(),
+        level: defender_level,
+        current_hp: CombatEngine::base_hp(defender_level),
+        max_hp: CombatEngine::base_hp(defender_level),
+        energy: CombatEngine::base_energy(defender_level),
+    };
+
+    let result = CombatEngine::resolve(&action, &mut attacker, &mut defender);
+
+    let resp = CombatResponse {
+        damage_dealt: result.damage_dealt,
+        healing_done: result.healing_done,
+        energy_cost: result.energy_cost,
+    };
+
+    state
+        .metrics
+        .combat_resolutions_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Broadcast combat result to WebSocket subscribers
+    if let Some(ref hub) = state.ws_hub {
+        hub.broadcast(crate::websocket::WsEvent::CombatResult {
+            winner: attacker_address,
+            loser: req.defender_address.clone(),
+            xp_awarded: result.damage_dealt as u64,
+        });
+    }
+    (StatusCode::OK, Json(ApiResponse::ok(resp))).into_response()
+}
+
+// ── Hiran AI Handlers ─────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct AiQuestNarrativeRequest {
+    pub player_address: String,
+    pub consciousness_level: String,
+    pub quest_theme: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AiTextResponse {
+    pub result: String,
+}
+
+/// POST /api/v1/oasis/ai/quest-narrative
+async fn ai_quest_narrative(
+    State(state): State<OasisState>,
+    Json(req): Json<AiQuestNarrativeRequest>,
+) -> impl IntoResponse {
+    match state
+        .hiran
+        .generate_quest_narrative(
+            &req.player_address,
+            &req.consciousness_level,
+            &req.quest_theme,
+        )
+        .await
+    {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(ApiResponse::ok(AiTextResponse { result })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AiConsciousnessEvalRequest {
+    pub player_address: String,
+    pub total_xp: u64,
+    pub current_level: String,
+    pub blocks_mined: u64,
+}
+
+/// POST /api/v1/oasis/ai/consciousness-eval
+async fn ai_consciousness_eval(
+    State(state): State<OasisState>,
+    Json(req): Json<AiConsciousnessEvalRequest>,
+) -> impl IntoResponse {
+    match state
+        .hiran
+        .evaluate_consciousness(
+            &req.player_address,
+            req.total_xp,
+            &req.current_level,
+            req.blocks_mined,
+        )
+        .await
+    {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(ApiResponse::ok(AiTextResponse { result })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AiNpcDialogueRequest {
+    pub npc_name: String,
+    pub npc_role: String,
+    pub player_question: String,
+}
+
+/// POST /api/v1/oasis/ai/npc-dialogue
+async fn ai_npc_dialogue(
+    State(state): State<OasisState>,
+    Json(req): Json<AiNpcDialogueRequest>,
+) -> impl IntoResponse {
+    match state
+        .hiran
+        .npc_dialogue(&req.npc_name, &req.npc_role, &req.player_question)
+        .await
+    {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(ApiResponse::ok(AiTextResponse { result })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::error(&e.to_string())),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/v1/oasis/ai/hiran-health
+async fn ai_hiran_health(State(state): State<OasisState>) -> impl IntoResponse {
+    let enabled = state.hiran.is_enabled();
+    let reachable = state.hiran.health().await;
+    Json(ApiResponse::ok(serde_json::json!({
+        "enabled": enabled,
+        "reachable": reachable,
+    })))
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::Player;
+    use axum::{
+        body::Body,
+        http::{HeaderMap, HeaderValue, Request, StatusCode},
+        response::Response,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use rand::rngs::OsRng;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tower::util::ServiceExt;
+
+    fn test_state() -> OasisState {
+        let db = OasisDb::in_memory().expect("db");
+        let config = OasisConfig::default();
+        let quest_mgr = Arc::new(QuestManager::new(crate::quests::QuestRegistry::default()));
+        let metrics = OasisMetrics::new();
+        let ws_hub = Some(crate::websocket::WsHub::new());
+        let mut state = OasisState::new(db, config, quest_mgr, metrics, ws_hub);
+        // Auth tests must deterministically exercise the legacy wallet path,
+        // independently of the operator's OASIS_ZIS_AUTH environment.
+        state.zis_client = None;
+        state
+    }
+
+    fn test_state_with_quests() -> OasisState {
+        let mut state = test_state();
+        let registry = crate::quests::QuestRegistry::from_avatars_json(
+            r#"{
+                "avatars": [{
+                    "id": 1,
+                    "name": "Rama",
+                    "quests": [{"title": "Exile", "description": "Choose dharma"}]
+                }]
+            }"#,
+        )
+        .unwrap();
+        state.quest_mgr = Arc::new(QuestManager::new(registry));
+        state
+    }
+
+    #[derive(Clone)]
+    struct TestWallet {
+        address: String,
+        headers: HeaderMap,
+    }
+
+    impl TestWallet {
+        fn new() -> Self {
+            let mut csprng = OsRng;
+            let signing_key = SigningKey::generate(&mut csprng);
+            let address = crate::auth::derive_address(signing_key.verifying_key().as_bytes());
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let message = format!(
+                "{}:{timestamp}:OASIS auth test",
+                hex::encode(signing_key.verifying_key().as_bytes())
+            );
+            let signature = hex::encode(signing_key.sign(message.as_bytes()).to_bytes());
+
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                crate::auth::HDR_ADDRESS,
+                HeaderValue::from_str(&address).unwrap(),
+            );
+            headers.insert(
+                crate::auth::HDR_SIGNATURE,
+                HeaderValue::from_str(&signature).unwrap(),
+            );
+            headers.insert(
+                crate::auth::HDR_MESSAGE,
+                HeaderValue::from_str(&message).unwrap(),
+            );
+            headers.insert(
+                crate::auth::HDR_TIMESTAMP,
+                HeaderValue::from_str(&timestamp.to_string()).unwrap(),
+            );
+            Self { address, headers }
+        }
+    }
+
+    async fn post_json(
+        app: Router,
+        uri: &str,
+        body: serde_json::Value,
+        wallet: Option<&TestWallet>,
+    ) -> Response {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(wallet) = wallet {
+            for (name, value) in &wallet.headers {
+                request = request.header(name, value);
+            }
+        }
+        app.oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    }
+
+    #[tokio::test]
+    async fn test_health_endpoint() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_get_player_creates_if_missing() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/player/zion1newplayer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_leaderboard_endpoint() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/leaderboard")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_territory_map_endpoint() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/map")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_reward_pools_endpoint() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/rewards/pools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_award_xp_endpoint() {
+        let state = test_state();
+        let wallet = TestWallet::new();
+        state
+            .db
+            .save_player(&Player::new(wallet.address.clone()))
+            .unwrap();
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "source": "block_mined",
+            "amount": 10
+        });
+        let resp = post_json(
+            app,
+            &format!("/api/v1/oasis/player/{}/xp", wallet.address),
+            body,
+            Some(&wallet),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_list_guilds_endpoint() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/guilds")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_get_guild_not_found() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/guild/nonexistent-id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_top100_leaderboard_endpoint() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/leaderboard/top100")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_golden_egg_progress_endpoint() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/golden-egg/progress/zion1test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_prize_tiers_endpoint() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/prize-tiers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_scan_world_endpoint() {
+        let state = test_state();
+        let wallet = TestWallet::new();
+        state
+            .db
+            .save_player(&Player::new(wallet.address.clone()))
+            .unwrap();
+        let app = build_router(state);
+        let resp = post_json(
+            app,
+            &format!(
+                "/api/v1/oasis/player/{}/worlds/NOVA_ZEME/scan",
+                wallet.address
+            ),
+            serde_json::json!({ "xp": 150 }),
+            Some(&wallet),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_approach_world_endpoint() {
+        let state = test_state();
+        let wallet = TestWallet::new();
+        state
+            .db
+            .save_player(&Player::new(wallet.address.clone()))
+            .unwrap();
+        let app = build_router(state);
+        let resp = post_json(
+            app,
+            &format!(
+                "/api/v1/oasis/player/{}/worlds/NOVA_ZEME/approach",
+                wallet.address
+            ),
+            serde_json::json!({}),
+            Some(&wallet),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_list_worlds_endpoint() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/worlds")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_get_world_endpoint() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/worlds/NOVA_ZEME")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_get_world_not_found() {
+        let state = test_state();
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/worlds/NONEXISTENT")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_discover_world_clue_endpoint() {
+        let state = test_state();
+        let wallet = TestWallet::new();
+        state
+            .db
+            .save_player(&Player::new(wallet.address.clone()))
+            .unwrap();
+        let app = build_router(state);
+        let resp = post_json(
+            app,
+            &format!(
+                "/api/v1/oasis/player/{}/worlds/ALPHA_CENTAURI/clue",
+                wallet.address
+            ),
+            serde_json::Value::Null,
+            Some(&wallet),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_create_raid_team_endpoint() {
+        let state = test_state();
+        let wallet = TestWallet::new();
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "name": "Golden Egg Raiders",
+            "leader_address": wallet.address
+        });
+        let resp = post_json(app, "/api/v1/oasis/raid-team", body, Some(&wallet)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let json = response_json(resp).await;
+        assert_eq!(json["data"]["leader_address"], wallet.address);
+    }
+
+    #[tokio::test]
+    async fn test_sensitive_mutations_require_authentication() {
+        let state = test_state();
+        let wallet = TestWallet::new();
+        let app = build_router(state);
+        let cases = vec![
+            (
+                format!("/api/v1/oasis/player/{}/xp", wallet.address),
+                serde_json::json!({ "source": "block_mined", "amount": 10 }),
+            ),
+            (
+                format!(
+                    "/api/v1/oasis/player/{}/worlds/NOVA_ZEME/scan",
+                    wallet.address
+                ),
+                serde_json::json!({ "xp": 100 }),
+            ),
+            (
+                format!(
+                    "/api/v1/oasis/player/{}/worlds/NOVA_ZEME/approach",
+                    wallet.address
+                ),
+                serde_json::json!({}),
+            ),
+            (
+                format!(
+                    "/api/v1/oasis/player/{}/worlds/NOVA_ZEME/discover",
+                    wallet.address
+                ),
+                serde_json::json!({}),
+            ),
+            (
+                format!(
+                    "/api/v1/oasis/player/{}/worlds/ALPHA_CENTAURI/clue",
+                    wallet.address
+                ),
+                serde_json::Value::Null,
+            ),
+            (
+                "/api/v1/oasis/guild".into(),
+                serde_json::json!({ "name": "Anonymous", "founder": wallet.address }),
+            ),
+            (
+                "/api/v1/oasis/guild/guild-1/join".into(),
+                serde_json::json!({ "address": wallet.address }),
+            ),
+            (
+                "/api/v1/oasis/raid-team".into(),
+                serde_json::json!({ "name": "Anonymous", "leader_address": wallet.address }),
+            ),
+            (
+                "/api/v1/oasis/raid-team/raid-1/join".into(),
+                serde_json::json!({
+                    "address": wallet.address,
+                    "consciousness_level": 1,
+                    "role": "Dps"
+                }),
+            ),
+            (
+                format!(
+                    "/api/v1/oasis/player/{}/quests/1_0/complete",
+                    wallet.address
+                ),
+                serde_json::Value::Null,
+            ),
+            (
+                "/api/v1/oasis/combat/resolve".into(),
+                serde_json::json!({
+                    "action": "strike",
+                    "attacker_address": wallet.address,
+                    "defender_address": "zion1defender",
+                    "attacker_level": 1,
+                    "defender_level": 1,
+                    "base_damage": 10
+                }),
+            ),
+        ];
+
+        for (uri, body) in cases {
+            let response = post_json(app.clone(), &uri, body, None).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_identity_cannot_mutate_another_players_path() {
+        let state = test_state_with_quests();
+        let db = state.db.clone();
+        let identity_a = TestWallet::new();
+        let identity_b = TestWallet::new();
+        let mut player_b = Player::new(identity_b.address.clone());
+        player_b.total_xp = 2_500;
+        player_b.level = crate::consciousness::ConsciousnessLevel::from_xp(2_500);
+        db.save_player(&player_b).unwrap();
+        let app = build_router(state);
+        let cases = vec![
+            (
+                format!("/api/v1/oasis/player/{}/xp", identity_b.address),
+                serde_json::json!({ "source": "block_mined", "amount": 10 }),
+            ),
+            (
+                format!(
+                    "/api/v1/oasis/player/{}/worlds/NOVA_ZEME/scan",
+                    identity_b.address
+                ),
+                serde_json::json!({ "xp": 100 }),
+            ),
+            (
+                format!(
+                    "/api/v1/oasis/player/{}/worlds/NOVA_ZEME/approach",
+                    identity_b.address
+                ),
+                serde_json::json!({}),
+            ),
+            (
+                format!(
+                    "/api/v1/oasis/player/{}/worlds/NOVA_ZEME/discover",
+                    identity_b.address
+                ),
+                serde_json::json!({}),
+            ),
+            (
+                format!(
+                    "/api/v1/oasis/player/{}/worlds/ALPHA_CENTAURI/clue",
+                    identity_b.address
+                ),
+                serde_json::Value::Null,
+            ),
+            (
+                format!(
+                    "/api/v1/oasis/player/{}/quests/1_0/complete",
+                    identity_b.address
+                ),
+                serde_json::Value::Null,
+            ),
+        ];
+
+        for (uri, body) in cases {
+            let response = post_json(app.clone(), &uri, body, Some(&identity_a)).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
+
+        let unchanged = db.get_player(&identity_b.address).unwrap().unwrap();
+        assert_eq!(unchanged.total_xp, 2_500);
+        assert!(!unchanged.has_scanned_world("NOVA_ZEME"));
+        assert!(!unchanged.has_approached_world("NOVA_ZEME"));
+        assert!(!unchanged.has_discovered_world("NOVA_ZEME"));
+        assert_eq!(db.get_clue_count(&identity_b.address).unwrap(), 0);
+        assert!(db
+            .get_quest_progress(&identity_b.address, "1_0")
+            .unwrap()
+            .is_none());
+
+        let response = post_json(
+            app,
+            &format!(
+                "/api/v1/oasis/player/{}/quests/1_0/complete",
+                identity_a.address
+            ),
+            serde_json::Value::Null,
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            db.get_quest_progress(&identity_a.address, "1_0")
+                .unwrap()
+                .unwrap()
+                .completed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_guild_and_raid_mutations_bind_body_address_to_identity() {
+        let state = test_state();
+        let db = state.db.clone();
+        let identity_a = TestWallet::new();
+        let identity_b = TestWallet::new();
+        for wallet in [&identity_a, &identity_b] {
+            let mut player = Player::new(wallet.address.clone());
+            player.total_xp = crate::guild::MIN_LEVEL_CREATE;
+            player.level = crate::consciousness::ConsciousnessLevel::from_xp(player.total_xp);
+            db.save_player(&player).unwrap();
+        }
+        let app = build_router(state);
+
+        let response = post_json(
+            app.clone(),
+            "/api/v1/oasis/guild",
+            serde_json::json!({ "name": "Impersonated", "founder": identity_b.address }),
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(db.guild_count().unwrap(), 0);
+
+        let response = post_json(
+            app.clone(),
+            "/api/v1/oasis/guild",
+            serde_json::json!({ "name": "Owned", "founder": identity_a.address }),
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let json = response_json(response).await;
+        assert_eq!(json["data"]["founder"], identity_a.address);
+
+        let joinable = Guild::new(
+            "guild-join".into(),
+            "Joinable".into(),
+            "zion1founder".into(),
+        );
+        db.save_guild(&joinable).unwrap();
+        let response = post_json(
+            app.clone(),
+            "/api/v1/oasis/guild/guild-join/join",
+            serde_json::json!({ "address": identity_b.address }),
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!db
+            .get_guild("guild-join")
+            .unwrap()
+            .unwrap()
+            .members
+            .contains(&identity_b.address));
+
+        let response = post_json(
+            app.clone(),
+            "/api/v1/oasis/guild/guild-join/join",
+            serde_json::json!({ "address": identity_a.address }),
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(db
+            .get_guild("guild-join")
+            .unwrap()
+            .unwrap()
+            .members
+            .contains(&identity_a.address));
+
+        let response = post_json(
+            app.clone(),
+            "/api/v1/oasis/raid-team",
+            serde_json::json!({ "name": "Impersonated", "leader_address": identity_b.address }),
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = post_json(
+            app.clone(),
+            "/api/v1/oasis/raid-team",
+            serde_json::json!({ "name": "Owned", "leader_address": identity_a.address }),
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let json = response_json(response).await;
+        assert_eq!(json["data"]["leader_address"], identity_a.address);
+
+        let response = post_json(
+            app.clone(),
+            "/api/v1/oasis/raid-team/raid-1/join",
+            serde_json::json!({
+                "address": identity_b.address,
+                "consciousness_level": 1,
+                "role": "Dps"
+            }),
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = post_json(
+            app,
+            "/api/v1/oasis/raid-team/raid-1/join",
+            serde_json::json!({
+                "address": identity_a.address,
+                "consciousness_level": 1,
+                "role": "Dps"
+            }),
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_combat_binds_attacker_to_identity() {
+        let identity_a = TestWallet::new();
+        let identity_b = TestWallet::new();
+        let app = build_router(test_state());
+        let response = post_json(
+            app.clone(),
+            "/api/v1/oasis/combat/resolve",
+            serde_json::json!({
+                "action": "strike",
+                "attacker_address": identity_b.address,
+                "defender_address": "zion1defender",
+                "attacker_level": 1,
+                "defender_level": 1,
+                "base_damage": 10
+            }),
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = post_json(
+            app,
+            "/api/v1/oasis/combat/resolve",
+            serde_json::json!({
+                "action": "strike",
+                "attacker_address": identity_a.address,
+                "defender_address": "zion1defender",
+                "attacker_level": 1,
+                "defender_level": 1,
+                "base_damage": 10
+            }),
+            Some(&identity_a),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_legacy_wallet_fallback_remains_identity_bound() {
+        let mut state = test_state();
+        state.zis_client = Some(ZisClient::new(true, "http://127.0.0.1:9"));
+        let wallet = TestWallet::new();
+        let other = TestWallet::new();
+        let app = build_router(state);
+
+        let response = post_json(
+            app.clone(),
+            &format!("/api/v1/oasis/player/{}/xp", wallet.address),
+            serde_json::json!({ "source": "block_mined", "amount": 10 }),
+            Some(&wallet),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = post_json(
+            app,
+            &format!("/api/v1/oasis/player/{}/xp", other.address),
+            serde_json::json!({ "source": "block_mined", "amount": 10 }),
+            Some(&wallet),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_zis_identity_authorizes_only_owned_addresses() {
+        let identity_a = TestWallet::new();
+        let identity_b = TestWallet::new();
+        let zis_user = serde_json::json!({
+            "id": "user-a",
+            "primaryAddress": identity_a.address,
+            "displayName": "Player A",
+            "role": "user",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "loginCount": 0,
+            "linkedAddresses": [],
+            "oasisPlayer": null
+        });
+        let zis_app = axum::Router::new().route(
+            "/api/auth/me",
+            axum::routing::get(move || {
+                let user = zis_user.clone();
+                async move { Json(user) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, zis_app).await.unwrap();
+        });
+
+        let mut state = test_state();
+        state.zis_client = Some(ZisClient::new(true, format!("http://{address}")));
+        let db = state.db.clone();
+        let mut player = Player::new(identity_a.address.clone());
+        player.total_xp = crate::guild::MIN_LEVEL_CREATE;
+        player.level = crate::consciousness::ConsciousnessLevel::from_xp(player.total_xp);
+        db.save_player(&player).unwrap();
+        let app = build_router(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/oasis/player/{}/xp", identity_a.address))
+                    .header("cookie", "zion_session=test-session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "source": "block_mined", "amount": 10 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/oasis/player/{}/xp", identity_b.address))
+                    .header("cookie", "zion_session=test-session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "source": "block_mined", "amount": 10 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        for (founder, expected) in [
+            (identity_b.address.clone(), StatusCode::FORBIDDEN),
+            (identity_a.address.clone(), StatusCode::CREATED),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/oasis/guild")
+                        .header("cookie", "zion_session=test-session")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "name": "ZIS guild", "founder": founder })
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+
+        server.abort();
+    }
+
+    // ── Market → OASIS reverse-sync webhook tests ──────────────────────────
+
+    fn webhook_state() -> OasisState {
+        let mut s = test_state();
+        s.webhook_secret = Some("test-secret".to_string());
+        s
+    }
+
+    fn sale_body(tx: &str) -> String {
+        serde_json::json!({
+            "buyerAddress": "zion1buyer",
+            "sellerAddress": "zion1seller",
+            "artifactCategory": "avatar",
+            "artifactName": "Nova",
+            "contractAddress": "0xabc",
+            "tokenId": "7",
+            "price": "1000000",
+            "txHash": tx
+        })
+        .to_string()
+    }
+
+    async fn post_webhook(
+        app: &Router,
+        uri: &str,
+        body: String,
+        secret: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(s) = secret {
+            req = req.header("x-oasis-webhook-secret", s);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn test_market_sale_webhook_awards_xp() {
+        let state = webhook_state();
+        let db = state.db.clone();
+        let app = build_router(state);
+        let (status, json) = post_webhook(
+            &app,
+            "/api/v1/oasis/market/sale",
+            sale_body("0xtx1"),
+            Some("test-secret"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["success"], true);
+        assert_eq!(json["data"]["awarded"], true);
+        assert_eq!(json["data"]["xpGained"], 100);
+        let player = db.get_player("zion1buyer").unwrap().unwrap();
+        assert_eq!(player.total_xp, 100);
+    }
+
+    #[tokio::test]
+    async fn test_market_sale_webhook_idempotent_on_tx_hash() {
+        let app = build_router(webhook_state());
+        let (s1, j1) = post_webhook(
+            &app,
+            "/api/v1/oasis/market/sale",
+            sale_body("0xtx_dup"),
+            Some("test-secret"),
+        )
+        .await;
+        let (s2, j2) = post_webhook(
+            &app,
+            "/api/v1/oasis/market/sale",
+            sale_body("0xtx_dup"),
+            Some("test-secret"),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK);
+        assert_eq!(s2, StatusCode::OK);
+        assert_eq!(j1["data"]["awarded"], true);
+        assert_eq!(j2["data"]["awarded"], false);
+        assert_eq!(j2["data"]["updated"], false);
+    }
+
+    #[tokio::test]
+    async fn test_market_webhook_rejects_missing_and_wrong_secret() {
+        // No secret configured → 503 (disabled)
+        let app_off = build_router(test_state());
+        let (s, _) = post_webhook(
+            &app_off,
+            "/api/v1/oasis/market/sale",
+            sale_body("0xtx_off"),
+            Some("anything"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Configured but wrong/missing header → 401
+        let app = build_router(webhook_state());
+        let (s1, _) = post_webhook(
+            &app,
+            "/api/v1/oasis/market/sale",
+            sale_body("0xtx_wrong"),
+            Some("wrong"),
+        )
+        .await;
+        let (s2, _) = post_webhook(
+            &app,
+            "/api/v1/oasis/market/sale",
+            sale_body("0xtx_none"),
+            None,
+        )
+        .await;
+        assert_eq!(s1, StatusCode::UNAUTHORIZED);
+        assert_eq!(s2, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_territory_transfer_webhook_updates_map() {
+        let state = webhook_state();
+        let app = build_router(state);
+        let body = serde_json::json!({
+            "territoryId": "mount_zion",
+            "newController": "zion1newowner",
+            "previousController": "zion1old",
+            "txHash": "0xterr1"
+        })
+        .to_string();
+        let (status, json) = post_webhook(
+            &app,
+            "/api/v1/oasis/territory/transfer",
+            body,
+            Some("test-secret"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["data"]["updated"], true);
+
+        // The override must be visible via GET /api/v1/oasis/map
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/oasis/map")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let map: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let tz = &map["data"]["territories"]["mount_zion"];
+        assert_eq!(tz["controller"], "zion1newowner");
+    }
+
+    #[tokio::test]
+    async fn test_remaining_webhooks_acknowledge() {
+        let app = build_router(webhook_state());
+        let cases = [
+            (
+                "/api/v1/oasis/market/listing",
+                serde_json::json!({
+                    "sellerAddress": "zion1seller",
+                    "artifactCategory": "territory",
+                    "contractAddress": "0xabc",
+                    "tokenId": "3",
+                    "price": "500",
+                    "saleType": "fixed"
+                })
+                .to_string(),
+            ),
+            (
+                "/api/v1/oasis/golden-egg/claim",
+                serde_json::json!({
+                    "buyerAddress": "zion1buyer",
+                    "tierRank": 1,
+                    "txHash": "0xegg1"
+                })
+                .to_string(),
+            ),
+            (
+                "/api/v1/oasis/avatar/mint",
+                serde_json::json!({
+                    "avatarId": 4,
+                    "owner": "zion1owner",
+                    "txHash": "0xav1"
+                })
+                .to_string(),
+            ),
+        ];
+        for (uri, body) in cases {
+            let (status, json) = post_webhook(&app, uri, body, Some("test-secret")).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(json["success"], true, "{uri}");
+            assert_eq!(json["data"]["updated"], true, "{uri}");
+        }
+    }
+}

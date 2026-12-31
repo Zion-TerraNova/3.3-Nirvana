@@ -1,0 +1,1328 @@
+<!doctype html>
+<html lang="cs">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'"
+    />
+    <title>ZION Desktop</title>
+    <style>
+      /* Design sdílený se ZionEngine (ZionEngine/src/styles/hud.css):
+         stejné %barvy, stejný klíč `zion-theme`, aby se okno klienta a engin
+         přepínaly společně a působily jako jedno prostředí. */
+      :root,
+      [data-theme='dark'] {
+        --ink: #101c2b;
+        --ink-2: #16283c;
+        --line: #24405c;
+        --parchment: #f0e1be;
+        --muted: #9fb3c8;
+        --amber: #e7aa4b;
+        --fern: #344a36;
+        --rust: #9d493d;
+        --ok: #5aa06b;
+        --warn: #d9a13b;
+        --err: #c8564b;
+        --ze-bg: #05070c;
+        --ze-surface: rgba(12, 20, 31, 0.78);
+        --ze-surface-strong: rgba(13, 22, 35, 0.92);
+        --ze-surface-hover: rgba(231, 170, 75, 0.14);
+        --ze-border: rgba(240, 225, 190, 0.18);
+        --ze-border-hover: rgba(231, 170, 75, 0.75);
+        --ze-accent: #e7aa4b;
+        --ze-text: #f0e1be;
+        --tab-bg: rgba(9, 18, 28, 0.92);
+        --card-bg: linear-gradient(180deg, rgba(34, 56, 80, 0.5), rgba(16, 28, 43, 0.55));
+        --input-bg: #0c1826;
+        --logs-bg: #07111b;
+        --hero-grad: radial-gradient(600px 220px at 6% 55%, rgba(231,170,75,0.16), transparent 70%), linear-gradient(115deg, rgba(231,170,75,0.10), rgba(16,28,43,0.55) 45%, rgba(52,74,54,0.22));
+        color-scheme: dark;
+      }
+      [data-theme='parchment'] {
+        --ink: #f0e1be;
+        --ink-2: #f8efd9;
+        --line: rgba(16, 28, 43, 0.2);
+        --parchment: #101c2b;
+        --muted: #4e4a3d;
+        --amber: #9d5a12;
+        --fern: #526b4f;
+        --rust: #a04436;
+        --ok: #2f6f45;
+        --warn: #9d5a12;
+        --err: #a63d31;
+        --ze-bg: #f0e1be;
+        --ze-surface: rgba(248, 239, 217, 0.82);
+        --ze-surface-strong: rgba(248, 239, 217, 0.96);
+        --ze-surface-hover: rgba(231, 170, 75, 0.24);
+        --ze-border: rgba(16, 28, 43, 0.2);
+        --ze-border-hover: #9d5a12;
+        --ze-accent: #9d5a12;
+        --ze-text: #101c2b;
+        --tab-bg: rgba(248, 239, 217, 0.92);
+        --card-bg: linear-gradient(180deg, rgba(255, 250, 236, 0.86), rgba(240, 225, 190, 0.72));
+        --input-bg: #fbf5e6;
+        --logs-bg: #f3e8cf;
+        --hero-grad: radial-gradient(600px 220px at 6% 55%, rgba(157,90,18,0.16), transparent 70%), linear-gradient(115deg, rgba(231,170,75,0.18), rgba(240,225,190,0.7) 45%, rgba(52,74,54,0.12));
+        color-scheme: light;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; }
+      body {
+        background: radial-gradient(1200px 800px at 80% -10%, rgba(231,170,75,0.14) 0%, var(--ink) 48%, var(--ze-bg) 100%);
+        color: var(--parchment);
+        font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        display: grid;
+        grid-template-rows: auto 1fr;
+        height: 100vh;
+        overflow: hidden;
+      }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .muted { color: var(--muted); }
+      .top {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 12px 18px; border-bottom: 1px solid var(--ze-border);
+        background: var(--ze-surface); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      }
+      /* ZionEngine HUD ovládání: frostované pilulky, jantarový hover, focus outline. */
+      .ze-ctl {
+        display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+        min-height: 32px; padding: 0 11px; border-radius: 999px;
+        border: 1px solid var(--ze-border); background: var(--ze-surface);
+        color: var(--parchment); font: inherit; font-size: 12px; cursor: pointer;
+        backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+        transition: border-color 160ms ease, background-color 160ms ease, transform 160ms ease;
+      }
+      .ze-ctl--icon { width: 32px; min-width: 32px; padding: 0; }
+      .ze-ctl:hover { border-color: var(--ze-border-hover); background: var(--ze-surface-hover); transform: translateY(-1px); }
+      .ze-ctl.is-engine { border-color: rgba(231,170,75,0.75); color: var(--amber); font-weight: 600; box-shadow: 0 0 22px -10px var(--amber); }
+      .ze-ctl:focus-visible, button.btn:focus-visible, nav.tabs button:focus-visible {
+        outline: 2px solid var(--amber); outline-offset: 2px;
+      }
+      .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: 0.02em; }
+      .brand-mark { width: 26px; height: 26px; border-radius: 7px; display: block; }
+      .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 12px var(--amber); }
+      .pill-dot {
+        width: 7px; height: 7px; border-radius: 50%; display: inline-block;
+        margin-right: 6px; vertical-align: 1px; background: var(--muted); opacity: 0.7;
+      }
+      .pill-dot.on { background: #5ad18a; opacity: 1; box-shadow: 0 0 8px rgba(90, 209, 138, 0.7); }
+      .badge {
+        font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+        border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; color: var(--muted);
+      }
+      .status { display: flex; align-items: center; gap: 14px; }
+      .pill {
+        font-size: 12px; padding: 3px 10px; border-radius: 999px;
+        border: 1px solid var(--line); color: var(--muted);
+      }
+      .pill.running { border-color: var(--ok); color: var(--ok); }
+      .pill.starting, .pill.stopping { border-color: var(--warn); color: var(--warn); }
+      .pill.stopped { border-color: var(--rust); color: var(--err); }
+      nav.tabs {
+        position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+        display: flex; justify-content: center; gap: 4px;
+        padding: 8px 12px calc(8px + env(safe-area-inset-bottom));
+        background: var(--tab-bg); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+        border-top: 1px solid var(--ze-border);
+      }
+      nav.tabs button {
+        background: transparent; color: var(--muted); border: 1px solid transparent;
+        padding: 6px 12px 5px; border-radius: 10px; cursor: pointer; font: inherit;
+        display: flex; flex-direction: column; align-items: center; gap: 3px;
+        min-width: 64px; font-size: 11px; letter-spacing: 0.02em;
+      }
+      /* Lucide ikony: jedna sada, `currentColor`, konzistentní tloušťka. */
+      .icon-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+      .icon {
+        width: 18px; height: 18px; flex: 0 0 auto; display: inline-block;
+        fill: none; stroke: currentColor; stroke-width: 1.75;
+        stroke-linecap: round; stroke-linejoin: round; vertical-align: -3px;
+      }
+      .icon-sm { width: 15px; height: 15px; stroke-width: 1.9; vertical-align: -2px; }
+      .icon-lg { width: 22px; height: 22px; stroke-width: 1.6; }
+      nav.tabs button .icon { margin-bottom: 1px; opacity: 0.82; }
+      nav.tabs button.active .icon { opacity: 1; }
+      nav.tabs button:hover { color: var(--parchment); background: var(--ze-surface-hover); }
+      nav.tabs button.active {
+        color: var(--amber); background: var(--ze-surface-hover);
+        border-color: var(--ze-border-hover);
+      }
+      nav.tabs button.active .ico { filter: none; }
+      main { overflow: auto; padding: 18px 18px 96px; }
+      /* Mining Hardware — karty s on/off přepínačem jako v referenčním agentu. */
+      .hw-panel { margin-bottom: 14px; }
+      .hw-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+      .hw-head h3 { margin: 0; }
+      .hw-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-top: 10px; }
+      .hw-device {
+        display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px;
+        border: 1px solid var(--ze-border); border-radius: 10px; background: var(--ze-surface);
+      }
+      .hw-device.off { opacity: 0.55; }
+      .hw-device input[type="checkbox"] { width: auto; margin: 3px 0 0; flex: none; }
+      .hw-device-main { min-width: 0; flex: 1; }
+      .hw-device-name { font-weight: 600; font-size: 13px; }
+      .hw-device-meta { margin-top: 3px; color: var(--muted); font-size: 11px; line-height: 1.45; }
+      .hw-device-hr { margin-top: 4px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--amber); }
+      .hero {
+        position: relative; display: flex; align-items: center; gap: 8px;
+        margin-bottom: 16px; padding: 10px 20px 10px 0;
+        border: 1px solid var(--ze-border); border-radius: 16px; overflow: hidden;
+        background: var(--hero-grad);
+        box-shadow: inset 0 1px 0 rgba(240,225,190,0.06), 0 10px 30px -18px rgba(0,0,0,0.9);
+      }
+      .hero::after {
+        content: ''; position: absolute; inset: 0; pointer-events: none;
+        background: radial-gradient(120% 140% at 100% 50%, rgba(231,170,75,0.10), transparent 55%);
+      }
+      .hero-mark {
+        flex: 0 0 auto; width: 168px; height: 168px; margin: -18px 4px -18px 6px;
+        filter: drop-shadow(0 6px 22px rgba(231,170,75,0.28));
+      }
+      .hero-text { position: relative; z-index: 1; padding: 6px 0; }
+      .hero-text h2 { margin: 0 0 6px; font-size: 21px; letter-spacing: -0.01em; line-height: 1.2; }
+      .hero-text p { margin: 0; color: var(--muted); font-size: 13px; max-width: 62ch; }
+      .hero-text .kicker { display: inline-block; margin-bottom: 6px; font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--amber); }
+      .hero-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+      .hero-badges span {
+        font-size: 10.5px; letter-spacing: 0.04em; padding: 3px 9px; border-radius: 999px;
+        border: 1px solid rgba(231,170,75,0.32); color: var(--parchment);
+        background: rgba(231,170,75,0.08);
+      }
+      /* Hero s výtvarným podkladem (GPT art) — text zůstává v DOM, art je jen vrstva. */
+      .hero[data-art='1'] {
+        display: flex; align-items: flex-end; min-height: 300px; padding: 0;
+        /* `contain` na výšku = celý obraz, ne zoom do středu; prázdno vlevo nese text. */
+        background-image: var(--art); background-size: auto 100%; background-position: right center;
+        background-color: #0c1824; background-repeat: no-repeat;
+      }
+      .hero[data-art='1'] .hero-mark { display: none; }
+      .hero[data-art='1'] .hero-text { max-width: 620px; margin: 0; padding: 22px 24px; }
+      /* Plynulý přechod mezi inkoustovou plochou a levým okrajem obrazu. */
+      .hero[data-art='1']::after {
+        display: block; background: linear-gradient(90deg,
+          #0c1824 0%, rgba(12,24,36,0.97) 24%, rgba(12,24,36,0.86) 36%,
+          rgba(12,24,36,0.5) 50%, rgba(12,24,36,0.14) 62%, rgba(12,24,36,0) 72%);
+      }
+      .hero.compact { min-height: 0; padding: 14px 18px; }
+      .hero.compact .hero-text { padding: 0; }
+      .hero.compact h2 { font-size: 17px; }
+      .hero.compact[data-art='1'] {
+        min-height: 190px; display: flex; align-items: flex-end;
+        background-size: auto 100%; background-position: right center;
+      }
+      .hero.compact[data-art='1'] .hero-text { max-width: 560px; padding: 14px 18px; }
+      @media (max-width: 760px) {
+        .hero[data-art='1'] { min-height: 200px; background-size: cover; background-position: center; }
+        .hero[data-art='1'] .hero-text { max-width: none; padding: 16px; border-radius: 12px; }
+        .hero { flex-direction: column; align-items: flex-start; padding: 12px 16px 14px; gap: 0; }
+        .hero-mark { width: 116px; height: 116px; margin: -6px 0 2px -6px; align-self: center; }
+        .hero-text { padding: 0; }
+        .hero-text h2 { font-size: 18px; }
+      }
+      footer { display: none; }
+      .receive-address { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+      .receive-address code { word-break: break-all; font-size: 11px; color: var(--parchment); }
+      #wallet-qr { width: 180px; height: 180px; border-radius: 10px; background: #F0E1BE; display: block; margin: 10px auto 0; }
+      .wallet-balance { font-size: 24px; font-weight: 650; }
+      ul.coins { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 10px; }
+      ul.coins li {
+        display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: center;
+        padding-bottom: 8px; border-bottom: 1px solid rgba(36, 64, 92, 0.55);
+      }
+      ul.coins li:last-child { border-bottom: none; }
+      ul.coins .label { font-size: 12.5px; color: var(--parchment); }
+      ul.coins .label b { font-weight: 600; }
+      ul.coins .addr { grid-column: 1 / -1; font-size: 11px; color: var(--muted); word-break: break-all; }
+      ul.coins .bal { font-size: 11px; color: var(--amber); }
+      ul.checks { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 8px; }
+      ul.checks li { position: relative; padding-left: 20px; font-size: 12.5px; color: var(--muted); }
+      ul.checks li::before { content: '✓'; position: absolute; left: 0; color: var(--amber); }
+      ul.checks b { color: var(--parchment); font-weight: 600; }
+      .dock-version { position: fixed; right: 14px; bottom: 14px; font-size: 10px; color: var(--muted); z-index: 31; }
+      section[data-pane] { display: none; }
+      section[data-pane].active { display: block; }
+      .grid { display: grid; gap: 14px; }
+      .grid.c2 { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+      .grid.c3 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+      .card {
+        background: var(--card-bg);
+        border: 1px solid var(--ze-border); border-radius: 12px; padding: 14px 16px;
+      }
+      .card h3 { margin: 0 0 10px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+      .kpi { font-size: 26px; font-weight: 650; letter-spacing: -0.01em; }
+      .kpi small { font-size: 13px; color: var(--muted); font-weight: 400; }
+      table { width: 100%; border-collapse: collapse; }
+      .card, .grid { min-width: 0; }
+      /* Stream tabulka má 6 sloupců + dlouhý pool URL — v polovině karty
+         přetékala a text mizel pod okrajem. Fixed layout + ellipsis. */
+      #stream-card { min-width: 0; overflow: hidden; }
+      #stream-card table { table-layout: fixed; width: 100%; }
+      #stream-card th:nth-child(1), #stream-card td:nth-child(1) { width: 9%; }
+      #stream-card th:nth-child(2), #stream-card td:nth-child(2) { width: 17%; }
+      #stream-card th:nth-child(3), #stream-card td:nth-child(3) { width: 15%; }
+      #stream-card th:nth-child(4), #stream-card td:nth-child(4) { width: 10%; }
+      #stream-card th:nth-child(5), #stream-card td:nth-child(5) { width: 10%; }
+      #stream-card th:nth-child(6), #stream-card td:nth-child(6) { width: 39%; }
+      #stream-card td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #stream-card td:nth-child(6) { font-size: 10.5px; }
+      th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid rgba(36, 64, 92, 0.6); font-size: 13px; }
+      th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+      tr:last-child td { border-bottom: none; }
+      label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+      input, select, textarea {
+        width: 100%; background: var(--input-bg); color: var(--parchment);
+        border: 1px solid var(--ze-border); border-radius: 8px; padding: 8px 10px; font: inherit;
+      }
+      textarea { resize: vertical; min-height: 74px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+      input:focus, select:focus, textarea:focus { outline: 1px solid var(--amber); border-color: var(--amber); }
+      .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+      .row > * { flex: 0 0 auto; }
+      .grow { flex: 1 1 160px; }
+      button.btn {
+        background: rgba(231, 170, 75, 0.14); color: var(--parchment);
+        border: 1px solid var(--amber); border-radius: 8px; padding: 8px 14px; cursor: pointer; font: inherit;
+      }
+      /* Ikona + text na jedné lince; `gap` drží rozestup i u delších popisků. */
+      button.btn { display: inline-flex; align-items: center; gap: 7px; }
+      button.btn:hover { background: rgba(231, 170, 75, 0.24); }
+      button.btn.primary { background: var(--amber); color: #221605; font-weight: 600; }
+      button.btn.danger { border-color: var(--rust); background: rgba(157, 73, 61, 0.18); }
+      button.btn.ghost { border-color: var(--ze-border); background: transparent; color: var(--muted); }
+      button.btn.ghost:hover { background: var(--ze-surface-hover); color: var(--parchment); }
+      button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+      .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+      .msg { margin-top: 10px; font-size: 13px; min-height: 18px; }
+      .msg.ok { color: var(--ok); }
+      .msg.err { color: var(--err); }
+      .msg.warn { color: var(--warn); }
+      ul.list { list-style: none; margin: 0; padding: 0; }
+      ul.list li {
+        display: flex; justify-content: space-between; gap: 10px; padding: 8px 0;
+        border-bottom: 1px solid rgba(36, 64, 92, 0.6); cursor: pointer;
+      }
+      ul.list li.active { color: var(--amber); }
+      ul.list li:last-child { border-bottom: none; }
+      code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+      pre.logs {
+        margin: 0; height: 46vh; overflow: auto; background: var(--logs-bg); border: 1px solid var(--ze-border);
+        border-radius: 10px; padding: 10px 12px; font-size: 12px; line-height: 1.45;
+        font-family: ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word;
+      }
+      .switch { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+      .switch input { width: auto; }
+      footer { padding: 8px 18px; border-top: 1px solid var(--line); font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+      .modal-backdrop {
+        position: fixed; inset: 0; background: rgba(4, 9, 15, 0.72); display: grid; place-items: center; z-index: 70;
+      }
+      .modal { width: min(560px, 92vw); background: var(--ze-surface-strong); border: 1px solid var(--ze-border); border-radius: 14px; padding: 20px; }
+      .modal h2 { margin: 0 0 8px; font-size: 16px; }
+      .wizard-backdrop {
+        position: fixed; inset: 0; background: rgba(4, 9, 15, 0.82); display: grid; place-items: center; z-index: 60;
+      }
+      .wizard {
+        width: min(720px, 94vw); background: var(--ze-surface-strong);
+        border: 1px solid var(--ze-border); border-radius: 16px; padding: 22px 24px 18px;
+      }
+      .wizard h2 { margin: 0 0 6px; font-size: 18px; }
+      .wizard .steps { display: flex; gap: 6px; margin: 14px 0 16px; }
+      .wizard .steps span { height: 4px; flex: 1; border-radius: 999px; background: rgba(36, 64, 92, 0.7); }
+      .wizard .steps span.on { background: var(--amber); }
+      .wizard .wiz-body { min-height: 210px; }
+      .wizard .wiz-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 18px; gap: 10px; }
+      .wizard ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+      .wizard li { margin: 4px 0; }
+      .wizard .big { font-size: 15px; color: var(--parchment); }
+      .wiz-note { border-left: 3px solid var(--amber); padding: 8px 12px; background: rgba(231,170,75,0.08); border-radius: 6px; font-size: 13px; }
+      [hidden] { display: none !important; }
+      canvas#spark { width: 100%; height: 64px; display: block; margin-top: 8px; }
+      .gpu-card {
+        border: 1px solid var(--ze-border); border-radius: 10px; padding: 10px 12px;
+        background: var(--ze-surface);
+      }
+      .gpu-card h4 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+      .gpu-card .meta { font-size: 12px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
+      .gpu-card .warn-tag { color: var(--warn); }
+      .tag { font-size: 11px; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--line); color: var(--muted); }
+
+      /* Port z 3.3 packages/ui: jemný scroll reveal + hover hloubka karet (Engine B). */
+      .card { transition: border-color 180ms ease, box-shadow 180ms ease; }
+      .card:hover {
+        border-color: var(--ze-border-hover);
+        box-shadow: 0 0 0 1px var(--ze-surface-hover), 0 12px 30px -18px rgba(231, 170, 75, 0.4);
+      }
+      @supports (animation-timeline: view()) {
+        @media (prefers-reduced-motion: no-preference) {
+          .card {
+            animation: card-in linear both;
+            animation-timeline: view();
+            animation-range: entry 0% entry 45%;
+          }
+        }
+      }
+      @keyframes card-in {
+        from { opacity: 0; translate: 0 14px; }
+        to { opacity: 1; translate: 0 0; }
+      }
+
+      /* ═══ Engine B — dashboard těžby (XMRig-style, referenční 3.2 agent) ═══ */
+      .eb-head {
+        display: flex; align-items: flex-end; justify-content: space-between;
+        gap: 16px; margin-bottom: 14px; flex-wrap: wrap;
+      }
+      .eb-kicker {
+        font-size: 10px; letter-spacing: 0.22em; text-transform: uppercase;
+        color: var(--amber); font-weight: 700;
+      }
+      .eb-title {
+        margin: 2px 0 0; font-size: 30px; line-height: 1.1; font-weight: 700;
+        background: linear-gradient(95deg, var(--parchment) 15%, var(--amber) 90%);
+        -webkit-background-clip: text; background-clip: text; color: transparent;
+      }
+      .eb-head-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+      .eb-chip {
+        font-size: 11px; border: 1px solid var(--line); border-radius: 999px;
+        padding: 4px 11px; color: var(--muted); white-space: nowrap;
+      }
+      .eb-status {
+        font-size: 11px; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase;
+        padding: 6px 15px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted);
+        display: inline-flex; align-items: center; gap: 7px;
+      }
+      .eb-status::before {
+        content: ''; width: 8px; height: 8px; border-radius: 50%;
+        background: currentColor; opacity: 0.8;
+      }
+      .eb-status.on { border-color: var(--amber); color: var(--amber); box-shadow: 0 0 22px -8px var(--amber); }
+      .eb-status.busy { border-color: var(--warn); color: var(--warn); }
+      .eb-panel { margin-bottom: 14px; }
+      .eb-panel-row {
+        display: flex; flex-wrap: wrap; gap: 10px 14px;
+        align-items: center; justify-content: space-between;
+      }
+      .eb-panel-left { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; }
+      .eb-panel-right { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+      .eb-gpu-badge {
+        display: inline-flex; align-items: center; gap: 7px;
+        font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase;
+        border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; color: var(--muted);
+      }
+      .eb-gpu-badge::before {
+        content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--amber);
+        box-shadow: 0 0 8px var(--amber);
+      }
+      .eb-select {
+        background: var(--input-bg); color: var(--parchment);
+        border: 1px solid var(--ze-border); border-radius: 9px; padding: 6px 10px;
+        font: inherit; font-size: 12px; cursor: pointer;
+        width: auto; flex: 0 0 auto; min-width: 120px;
+      }
+      .eb-select:focus { outline: 1px solid var(--amber); }
+      .eb-stats {
+        display: grid; grid-template-columns: repeat(auto-fit, minmax(196px, 1fr));
+        gap: 10px; margin-bottom: 14px;
+      }
+      .eb-stat {
+        border: 1px solid var(--ze-border); border-radius: 13px; padding: 12px 14px;
+        background: var(--card-bg);
+        display: flex; flex-direction: column; min-width: 0;
+      }
+      .eb-stat h3 {
+        margin: 0 0 7px; font-size: 10px; font-weight: 700; letter-spacing: 0.16em;
+        text-transform: uppercase; color: var(--muted);
+        display: flex; align-items: center; gap: 6px;
+      }
+      .eb-stat .v {
+        font-size: 25px; font-weight: 700; line-height: 1.15;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        color: var(--parchment); overflow-wrap: anywhere;
+      }
+      .eb-stat .v.amber { color: var(--amber); }
+      .eb-stat .l { font-size: 11px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+      .eb-sub {
+        display: flex; flex-wrap: wrap; gap: 10px 16px; margin-top: 9px;
+        padding-top: 8px; border-top: 1px solid rgba(159, 179, 200, 0.16);
+      }
+      .eb-sub > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+      .eb-sub .k {
+        font-size: 9px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted);
+      }
+      .eb-sub .val {
+        font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        color: var(--amber); overflow-wrap: anywhere;
+      }
+      .eb-spark { width: 100%; height: 40px; margin-top: 9px; display: block; }
+      .eb-section-head {
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 10px; margin-bottom: 10px; flex-wrap: wrap;
+      }
+      .eb-section-head h3 { margin: 0; display: flex; align-items: center; gap: 8px; }
+      .eb-stream-grid {
+        display: grid; grid-template-columns: repeat(auto-fit, minmax(238px, 1fr)); gap: 10px;
+      }
+      .eb-stream {
+        border: 1px solid var(--ze-border); border-left: 3px solid var(--amber); border-radius: 12px;
+        padding: 11px 13px; background: var(--ze-surface); min-width: 0;
+      }
+      .eb-stream.off { opacity: 0.5; border-left-color: var(--line); }
+      .eb-stream-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .eb-stream-label {
+        font-size: 10px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--muted);
+      }
+      .eb-coin { font-size: 15px; font-weight: 700; color: var(--amber); }
+      .eb-switch { position: relative; display: inline-block; width: 38px; height: 20px; flex: none; }
+      .eb-switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; z-index: 2; }
+      .eb-switch .track {
+        position: absolute; inset: 0; border-radius: 999px;
+        background: rgba(255, 255, 255, 0.09); border: 1px solid var(--line); transition: 0.18s;
+      }
+      .eb-switch .knob {
+        position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+        border-radius: 50%; background: var(--muted); transition: 0.18s;
+      }
+      .eb-switch input:checked ~ .track { background: rgba(231, 170, 75, 0.26); border-color: var(--amber); }
+      .eb-switch input:checked ~ .knob { left: 20px; background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+      .eb-hr {
+        font-size: 21px; font-weight: 700; margin-top: 7px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--parchment);
+      }
+      .eb-algo { font-size: 11px; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+      .eb-stream-foot {
+        display: flex; justify-content: space-between; gap: 8px;
+        margin-top: 7px; font-size: 11px; color: var(--muted);
+      }
+      .eb-detail {
+        display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+        margin-top: 9px; padding-top: 8px; border-top: 1px dashed rgba(159, 179, 200, 0.24);
+      }
+      .eb-detail > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+      .eb-detail .k { font-size: 9px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+      .eb-detail .v {
+        font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        overflow-wrap: anywhere;
+      }
+      .eb-gpu-grid {
+        display: grid; grid-template-columns: repeat(auto-fit, minmax(272px, 1fr)); gap: 10px;
+      }
+      .eb-gpu {
+        border: 1px solid var(--line); border-radius: 13px; padding: 12px 13px;
+        background: linear-gradient(180deg, rgba(52, 74, 54, 0.24), rgba(10, 20, 32, 0.75));
+        min-width: 0;
+      }
+      .eb-gpu-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+      .eb-gpu-head h4 { margin: 0; font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+      .eb-gpu-engine { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.1em; }
+      .eb-gpu-hr {
+        font-size: 20px; font-weight: 700; margin-top: 6px; color: var(--parchment);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      .eb-gpu-spark { width: 100%; height: 30px; margin-top: 6px; display: block; }
+      .eb-gpu-meta {
+        display: flex; flex-wrap: wrap; gap: 5px 12px; margin-top: 8px;
+        font-size: 11px; color: var(--muted);
+      }
+      .eb-gpu-meta b {
+        color: var(--parchment); font-weight: 600;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      .eb-bottom {
+        display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+        gap: 12px; margin-top: 14px;
+      }
+      .eb-log {
+        max-height: 220px; overflow: auto; font-size: 11.5px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        display: flex; flex-direction: column; gap: 3px;
+      }
+      .eb-log-row { display: flex; gap: 8px; align-items: baseline; }
+      .eb-log-row .t { color: var(--muted); flex: none; }
+      .eb-log-row .k { flex: none; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; }
+      .eb-log-row.accepted .k { color: var(--ok); }
+      .eb-log-row.rejected .k { color: var(--err); }
+      .eb-log-row.block .k { color: var(--amber); }
+    </style>
+  </head>
+  <body>
+    <!-- Lucide ikony (ISC) jako sprite — jednotná sada místo emoji.
+         `currentColor` + stroke 1.75; velikost řeší CSS (.icon / .icon-sm / .icon-lg). -->
+    <svg class="icon-sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-dashboard" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></symbol>
+      <symbol id="i-pickaxe" viewBox="0 0 24 24"><path d="m14 13-7.5 7.5c-.83.83-2.17.83-3 0 0 0 0 0 0 0a2.12 2.12 0 0 1 0-3L11 10"/><path d="m16 16 6-6"/><path d="m8 8 6-6"/><path d="m9 7 8 8"/><path d="m21 11-8-8"/></symbol>
+      <symbol id="i-wallet" viewBox="0 0 24 24"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/></symbol>
+      <symbol id="i-key" viewBox="0 0 24 24"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></symbol>
+      <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+      <symbol id="i-compass" viewBox="0 0 24 24"><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/><circle cx="12" cy="12" r="10"/></symbol>
+      <symbol id="i-scroll" viewBox="0 0 24 24"><path d="M15 12h-5"/><path d="M15 8h-5"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
+      <symbol id="i-gamepad" viewBox="0 0 24 24"><line x1="6" x2="10" y1="11" y2="11"/><line x1="8" x2="8" y1="9" y2="13"/><line x1="15" x2="15.01" y1="12" y2="12"/><line x1="18" x2="18.01" y1="10" y2="10"/><path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+      <symbol id="i-save" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+      <symbol id="i-import" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m8 11 4 4 4-4"/><path d="M8 5H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-4"/></symbol>
+      <symbol id="i-bag" viewBox="0 0 24 24"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></symbol>
+      <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+      <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></symbol>
+      <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+      <symbol id="i-plug" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></symbol>
+      <symbol id="i-message" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></symbol>
+      <symbol id="i-gauge" viewBox="0 0 24 24"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></symbol>
+      <symbol id="i-thermometer" viewBox="0 0 24 24"><path d="M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z"/></symbol>
+      <symbol id="i-rocket" viewBox="0 0 24 24"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+    </svg>
+
+    <header class="top">
+      <div class="brand">
+        <img class="brand-mark" src="./assets/logo-favicon.webp" alt="ZION" width="26" height="26" />
+        <span class="dot"></span>
+        <span id="product">ZION Desktop</span>
+        <span class="badge" id="edition">—</span>
+      </div>
+      <div class="status">
+        <span class="pill" id="state-pill">—</span>
+        <span class="mono" id="hashrate-top">—</span>
+        <button class="ze-ctl ze-ctl--icon" id="btn-theme" title="Přepnout motiv (Dark / Parchment)" aria-label="Přepnout motiv"><svg class="icon icon-sm"><use href="#i-sun"/></svg></button>
+        <button class="ze-ctl is-engine" data-app="https://oasis.zionterranova.com" title="Otevřít ZionEngine · Endurance v okně klienta"><svg class="icon icon-sm"><use href="#i-rocket"/></svg>ZionEngine</button>
+        <button class="ze-ctl" id="btn-nirvana" title="Otevřít nativní Nirvanu ve ZionEngine (za ZION Pass)"><svg class="icon icon-sm"><use href="#i-gamepad"/></svg>Nirvana</button>
+        <span class="muted mono" id="version"></span>
+      </div>
+    </header>
+
+    <nav class="tabs" id="tabs">
+      <button data-tab="dash" class="active"><svg class="icon icon-lg"><use href="#i-dashboard"/></svg>Přehled</button>
+      <button data-tab="mine"><svg class="icon icon-lg"><use href="#i-pickaxe"/></svg>Těžit</button>
+      <button data-tab="wallet"><svg class="icon icon-lg"><use href="#i-wallet"/></svg>Peněženka</button>
+      <button data-tab="licence"><svg class="icon icon-lg"><use href="#i-key"/></svg>Licence</button>
+      <button data-tab="node" id="tab-node" hidden><svg class="icon icon-lg"><use href="#i-server"/></svg>Node</button>
+      <button data-tab="more" id="tab-more" hidden><svg class="icon icon-lg"><use href="#i-compass"/></svg>Vše</button>
+      <button data-tab="settings"><svg class="icon icon-lg"><use href="#i-settings"/></svg>Nastavení</button>
+      <button data-tab="ai"><svg class="icon icon-lg"><use href="#i-message"/></svg>AI</button>
+      <button data-tab="logs"><svg class="icon icon-lg"><use href="#i-scroll"/></svg>Logy</button>
+      <button data-tab="about"><svg class="icon icon-lg"><use href="#i-info"/></svg>O aplikaci</button>
+    </nav>
+
+    <main>
+      <!-- Přehled -->
+      <section data-pane="dash" class="active">
+        <!-- ═══ Engine B hlavička ═══ -->
+        <div class="eb-head">
+          <div>
+            <span class="eb-kicker">Těžba</span>
+            <h1 class="eb-title">Dashboard</h1>
+          </div>
+          <div class="eb-head-right">
+            <span class="eb-chip" id="eb-chip">ZION · Mainnet</span>
+            <span class="eb-status" id="eb-status">Pauza</span>
+          </div>
+        </div>
+
+        <!-- ═══ Ovládání: start/stop, výběr coinů, backend ═══ -->
+        <div class="card eb-panel" id="eb-control">
+          <div class="eb-panel-row">
+            <div class="eb-panel-left">
+              <span class="eb-gpu-badge" id="eb-gpu-badge">Detekce GPU…</span>
+              <select class="eb-select" id="eb-coin-gpu" title="GPU stream (externí sidecar)">
+                <option value="QTU">GPU: QTU</option>
+                <option value="PRL">GPU: PRL</option>
+                <option value="">GPU: vypnuto</option>
+              </select>
+              <select class="eb-select" id="eb-coin-cpu" title="CPU stream (ZION pool)">
+                <option value="VRSC">CPU: VRSC</option>
+                <option value="">CPU: vypnuto</option>
+              </select>
+              <span class="pill" id="eb-backend">Backend: —</span>
+            </div>
+            <div class="eb-panel-right">
+              <button class="btn primary" id="btn-start"><svg class="icon icon-sm"><use href="#i-play"/></svg>Spustit těžbu</button>
+              <button class="btn danger" id="btn-stop"><svg class="icon icon-sm"><use href="#i-stop"/></svg>Zastavit</button>
+              <button class="btn ghost" id="btn-refresh"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Obnovit</button>
+            </div>
+          </div>
+          <div class="msg" id="dash-msg"></div>
+        </div>
+
+        <div class="hero" data-slot="dash">
+          <img class="hero-mark" src="./assets/logo-mark.webp" width="512" height="512" alt="ZION — kanon loga 3.3" />
+          <div class="hero-text">
+            <span class="kicker">ZION TerraNova · Mainnet Beta</span>
+            <h2>Těžba, peněženka a svět ZIONu</h2>
+            <p id="hero-sub">ZION + Boost streamy. Peněženka je non-custodial, seed zůstává v OS keychainu.</p>
+            <div class="hero-badges">
+              <span>ZION L1</span>
+              <span>Non-custodial</span>
+              <span id="hero-badge-edition">VIP</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- ═══ Mining Hardware — per-device on/off ═══ -->
+        <div class="card hw-panel" id="hw-dash-panel">
+          <div class="hw-head">
+            <h3>Mining Hardware <span class="hint" id="hw-dash-status" style="display:inline;margin-left:8px">detekce…</span></h3>
+            <button class="btn ghost" id="btn-hw-dash-rescan" style="padding:2px 10px;font-size:11px">
+              <svg class="icon icon-sm"><use href="#i-refresh"/></svg>Znovu detekovat
+            </button>
+          </div>
+          <div class="hw-list" id="hw-dash-list"><div class="muted">Načítám hardware…</div></div>
+        </div>
+
+        <!-- ═══ Statistiky (XMRig-style) ═══ -->
+        <div class="eb-stats">
+          <div class="eb-stat">
+            <h3><svg class="icon icon-sm"><use href="#i-spark"/></svg>Hashrate</h3>
+            <div class="v amber" id="st-hashrate">—</div>
+            <div class="l" id="st-hashrate-unit" title="Klikni pro přepnutí jednotek">kH/s</div>
+            <canvas id="st-spark" class="eb-spark"></canvas>
+            <div class="eb-sub">
+              <div><span class="k">10s</span><span class="val" id="st-hr-10s">—</span></div>
+              <div><span class="k">60s</span><span class="val" id="st-hr-60s">—</span></div>
+              <div><span class="k">15m</span><span class="val" id="st-hr-15m">—</span></div>
+              <div><span class="k">Max</span><span class="val" id="st-hr-max">—</span></div>
+            </div>
+          </div>
+          <div class="eb-stat">
+            <h3><svg class="icon icon-sm"><use href="#i-check"/></svg>Shares</h3>
+            <div class="v" id="st-shares">0 / 0</div>
+            <div class="l">Přijato / Odmítnuto</div>
+            <div class="eb-sub">
+              <div><span class="k">Rate</span><span class="val" id="st-share-rate">—</span></div>
+              <div><span class="k">Latency</span><span class="val" id="st-latency">—</span></div>
+            </div>
+          </div>
+          <div class="eb-stat">
+            <h3><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Uptime</h3>
+            <div class="v" id="st-uptime">00:00:00</div>
+            <div class="l">HH:MM:SS</div>
+            <div class="eb-sub">
+              <div><span class="k">Shares</span><span class="val" id="st-shares-total">—</span></div>
+              <div><span class="k">Streamy</span><span class="val" id="st-streams">—</span></div>
+            </div>
+          </div>
+          <div class="eb-stat">
+            <h3><svg class="icon icon-sm"><use href="#i-cpu"/></svg>Difficulty</h3>
+            <div class="v" id="st-difficulty">—</div>
+            <div class="l">Pool difficulty</div>
+            <div class="eb-sub">
+              <div><span class="k">Height</span><span class="val" id="st-height">—</span></div>
+              <div><span class="k">Algoritmus</span><span class="val" id="st-algo">—</span></div>
+            </div>
+          </div>
+          <div class="eb-stat">
+            <h3><svg class="icon icon-sm"><use href="#i-star"/></svg>Bloky</h3>
+            <div class="v" id="st-blocks">0</div>
+            <div class="l">Nalezené bloky</div>
+            <div class="eb-sub">
+              <div><span class="k">Potvrzeno</span><span class="val" id="st-blocks-confirmed">—</span></div>
+              <div><span class="k">Čeká</span><span class="val" id="st-blocks-pending">—</span></div>
+            </div>
+          </div>
+          <div class="eb-stat">
+            <h3><svg class="icon icon-sm"><use href="#i-monitor"/></svg>Hardware</h3>
+            <div class="v" id="st-threads">—</div>
+            <div class="l">Vláken CPU</div>
+            <div class="eb-sub">
+              <div><span class="k">CPU</span><span class="val" id="st-cpu-hr">—</span></div>
+              <div><span class="k">GPU</span><span class="val" id="st-gpu-hr">—</span></div>
+            </div>
+            <div class="l" id="st-device" style="margin-top:7px">—</div>
+          </div>
+        </div>
+
+        <!-- ═══ Streamy (Trinity) ═══ -->
+        <div class="card" id="stream-card">
+          <div class="eb-section-head">
+            <h3><svg class="icon icon-sm"><use href="#i-spark"/></svg>Streamy</h3>
+            <span class="pill" id="trinity-status">Pauza</span>
+          </div>
+          <div class="eb-stream-grid" id="trinity-grid">
+            <div class="muted">Načítám…</div>
+          </div>
+          <div class="hint" id="trinity-note" style="margin-top:9px"></div>
+        </div>
+
+        <!-- ═══ Telemetrie GPU ═══ -->
+        <div class="card" id="gpu-card-wrap" style="margin-top:14px">
+          <div class="eb-section-head">
+            <h3>
+              <svg class="icon icon-sm"><use href="#i-monitor"/></svg>Telemetrie GPU
+              <button class="btn ghost" id="btn-hw-rescan" style="padding:2px 10px;font-size:11px"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Znovu detekovat</button>
+            </h3>
+            <span class="hint" id="dash-telemetry-source">—</span>
+          </div>
+          <div class="eb-gpu-grid" id="gpu-cards"><div class="muted">Detekce…</div></div>
+          <div class="hint" id="gpu-note"></div>
+        </div>
+
+        <!-- ═══ Share log + relace ═══ -->
+        <div class="eb-bottom">
+          <div class="card" id="share-card">
+            <h3>Share log <span class="hint" style="font-weight:400">posledních 50</span></h3>
+            <div class="eb-log" id="share-log">
+              <div class="muted">Žádné události — share se objeví při těžbě.</div>
+            </div>
+          </div>
+          <div class="card" id="session-card">
+            <h3>Relace</h3>
+            <div class="eb-sub" style="margin-top:0;border-top:0;padding-top:0">
+              <div><span class="k">Přijato</span><span class="val" id="sess-accepted">0</span></div>
+              <div><span class="k">Odmítnuto</span><span class="val" id="sess-rejected">0</span></div>
+              <div><span class="k">Efektivita</span><span class="val" id="sess-efficiency">—</span></div>
+              <div><span class="k">Uptime</span><span class="val" id="sess-uptime">—</span></div>
+            </div>
+            <div class="grid c3" id="session-stats" style="margin-top:10px"><div class="muted">Miner neběží.</div></div>
+            <h3 style="margin-top:14px">Pool / síť</h3>
+            <div class="grid c3" id="pool-stats"><div class="muted">Načítám…</div></div>
+            <div class="hint" id="pool-fee"></div>
+          </div>
+        </div>
+
+        <!-- ═══ Ekosystém (pořadí dle ZionEngine Hubu) ═══ -->
+        <div class="card" style="margin-top:14px">
+          <h3>Ekosystém · ZionEngine</h3>
+          <div class="row">
+            <button class="btn" data-app="https://oasis.zionterranova.com"><svg class="icon icon-sm"><use href="#i-rocket"/></svg>ZionEngine · Endurance</button>
+            <button class="btn ghost" data-app="https://app.zionterranova.com"><svg class="icon icon-sm"><use href="#i-dashboard"/></svg>Portál</button>
+            <button class="btn ghost" data-app="https://pool.zionterranova.com"><svg class="icon icon-sm"><use href="#i-users"/></svg>Pool</button>
+            <button class="btn ghost" data-app="https://market.zionterranova.com"><svg class="icon icon-sm"><use href="#i-bag"/></svg>Market</button>
+            <button class="btn ghost" data-app="https://lumi.zionterranova.com"><svg class="icon icon-sm"><use href="#i-book"/></svg>Lumi</button>
+            <button class="btn ghost" data-app="https://dex.zionterranova.com"><svg class="icon icon-sm"><use href="#i-layers"/></svg>DEX</button>
+            <button class="btn ghost" data-app="https://dao.zionterranova.com"><svg class="icon icon-sm"><use href="#i-shield"/></svg>DAO</button>
+            <button class="btn ghost" data-app="https://oasis.zionterranova.com/oasis"><svg class="icon icon-sm"><use href="#i-globe"/></svg>OASIS</button>
+            <button class="btn ghost" data-app="https://oasis.zionterranova.com/nirvana"><svg class="icon icon-sm"><use href="#i-gamepad"/></svg>Nirvana</button>
+            <button class="btn ghost" data-app="https://app.zionterranova.com/zion-archive"><svg class="icon icon-sm"><use href="#i-book"/></svg>Archiv</button>
+            <button class="btn ghost" data-app="https://app.zionterranova.com/explorer"><svg class="icon icon-sm"><use href="#i-search"/></svg>Explorer</button>
+          </div>
+          <div class="hint">Otevře se v okně klienta — těžba běží dál. Přihlášení drží cookie ZIS; vstup do Nirvany podléhá ZION Passu.</div>
+        </div>
+      </section>
+      <!-- Těžit -->
+      <section data-pane="mine">
+        <div class="hero compact" data-slot="mine">
+          <div class="hero-text">
+            <span class="kicker">Těžit</span>
+            <h2>ZION + Boost streamy</h2>
+            <p id="mine-hero-sub">Jeden proces, až čtyři streamy. Změny se projeví po restartu těžby.</p>
+          </div>
+        </div>
+        <div class="grid c2">
+          <div class="card" id="mine-connection-card">
+            <h3>Připojení</h3>
+            <label for="pool">Pool (stratum)</label>
+            <input id="pool" list="pool-suggestions" placeholder="stratum.zionterranova.com:8444" />
+            <datalist id="pool-suggestions">
+              <option value="stratum.zionterranova.com:8444">Kanónický pool (doporučeno)</option>
+            </datalist>
+            <label for="worker">Worker</label>
+            <input id="worker" placeholder="desktop" />
+            <label for="backend">GPU backend</label>
+            <select id="backend">
+              <option value="auto">auto</option>
+              <option value="metal">metal</option>
+              <option value="opencl">opencl</option>
+              <option value="cuda">cuda</option>
+              <option value="cpu">cpu</option>
+            </select>
+            <label for="threads">CPU vlákna (ZION)</label>
+            <input id="threads" type="number" min="1" max="64" />
+            <div class="hint">Výchozí pool i RPC jdou z edice; měň jen když víš proč.</div>
+          </div>
+          <div class="card" id="stream-config-card">
+            <h3>Streamy</h3>
+            <div id="stream-toggles"></div>
+            <div class="hint" id="stream-note"></div>
+            <label style="margin-top:12px">Grafické karty (pin)</label>
+            <div id="gpu-pin"></div>
+            <div class="row" style="margin-top:12px">
+              <button class="btn" id="btn-apply">Uložit a restartovat</button>
+              <button class="btn ghost" id="btn-save">Jen uložit</button>
+            </div>
+            <div class="msg" id="mine-msg"></div>
+          </div>
+          <div class="card" id="mine-locked-card" hidden>
+            <h3>Těžba přednastavená</h3>
+            <p class="hint" style="margin-top:0">
+              ZION Boost Miner je <b>zero-config</b>: sestavu streamů, pool a performance
+              nastavuje edice — nemusíš (a nemůžeš) je měnit. Všichni těží na stejném
+              kanonickém poolu, takže hashrate, likvidita i payouty zůstávají soustředěné.
+            </p>
+            <ul class="checks">
+              <li><b>ZION</b> — hlavní stream, výplaty na tvou peněženku.</li>
+              <li><b>QTU</b> — GPU boost stream (financuje síť a likviditu).</li>
+              <li><b>VRSC</b> — CPU boost stream (běží i bez GPU).</li>
+            </ul>
+            <div class="hint" id="mine-locked-note">Spouštění a zastavení je na záložce Přehled.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Peněženka -->
+      <section data-pane="wallet">
+        <div class="hero compact" data-slot="wallet">
+          <div class="hero-text">
+            <span class="kicker">Peněženka</span>
+            <h2>ZION L1 · non-custodial</h2>
+            <p id="wallet-hero-sub">Seed zůstává v OS keychainu. Zůstatek čteme přímo z RPC.</p>
+          </div>
+        </div>
+        <div class="grid c2">
+          <div class="card">
+            <h3>Peněženky</h3>
+            <div class="wallet-balance" id="wallet-balance-zion">—</div>
+            <div class="hint" id="wallet-balance-detail">vyber peněženku</div>
+            <ul class="list" id="wallet-list"></ul>
+            <label for="wallet-label">Název nové peněženky</label>
+            <input id="wallet-label" placeholder="hlavní" />
+            <div class="row" style="margin-top:10px">
+              <button class="btn" id="btn-wallet-create"><svg class="icon icon-sm"><use href="#i-plus"/></svg>Vytvořit</button>
+              <button class="btn ghost" id="btn-wallet-import"><svg class="icon icon-sm"><use href="#i-import"/></svg>Importovat frázi</button>
+              <button class="btn ghost" id="btn-wallet-seed"><svg class="icon icon-sm"><use href="#i-eye"/></svg>Zobrazit frázi</button>
+              <button class="btn ghost" id="btn-wallet-backup"><svg class="icon icon-sm"><use href="#i-save"/></svg>Uložit zálohu</button>
+            </div>
+            <div class="msg" id="wallet-msg"></div>
+          </div>
+          <div class="card">
+            <h3>Přijmout ZION</h3>
+            <div class="receive-address">
+              <code id="receive-address">—</code>
+              <button class="btn ghost" id="btn-copy-address" style="padding:4px 10px"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Kopírovat</button>
+            </div>
+            <img id="wallet-qr" alt="QR adresy peněženky" hidden />
+            <div class="hint" id="receive-hint">Adresa pro příjem ZIONu (stejná síť).</div>
+          </div>
+          <div class="card">
+            <h3>Odeslat ZION</h3>
+            <label for="send-to">Cíl (zion1… / zpq1m65…)</label>
+            <input id="send-to" placeholder="zion1… / zpq1m65…" />
+            <label for="send-amount">Částka (ZION)</label>
+            <input id="send-amount" type="number" min="0" step="0.000001" />
+            <label for="send-memo">Memo (nepovinné)</label>
+            <input id="send-memo" />
+            <div class="row" style="margin-top:10px">
+              <button class="btn" id="btn-balance"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Obnovit zůstatek</button>
+              <button class="btn primary" id="btn-send"><svg class="icon icon-sm"><use href="#i-send"/></svg>Odeslat</button>
+              <button class="btn ghost" id="btn-consolidate"><svg class="icon icon-sm"><use href="#i-layers"/></svg>Konsolidovat UTXO</button>
+            </div>
+            <div class="msg" id="send-msg"></div>
+            <div class="hint" id="wallet-balance"></div>
+          </div>
+        </div>
+        <div class="grid c2" style="margin-top:14px">
+          <div class="card">
+            <h3>Záloha a bezpečnost</h3>
+            <ul class="checks">
+              <li><b>Seed zůstává v OS keychainu</b> — klient ho nikdy nezapisuje do configu ani do logu.</li>
+              <li><b>Ulož si záložní frázi</b> — bez ní prostředky po přeinstalaci nedostaneš zpět.</li>
+              <li><b>Nikdy ji nesdílej</b> — kdokoli s frází může utratit všechny prostředky.</li>
+            </ul>
+            <div class="row" style="margin-top:10px">
+              <button class="btn ghost" id="btn-wallet-backup-2"><svg class="icon icon-sm"><use href="#i-save"/></svg>Uložit záložní soubor</button>
+              <button class="btn ghost" id="btn-wallet-seed-2"><svg class="icon icon-sm"><use href="#i-eye"/></svg>Zobrazit frázi</button>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Další sítě z jedné fráze</h3>
+            <div class="hint">QTC, PRL, BTC, EVM a Solana se odvozují z tvého seedu (BIP44/84/86).
+            Klíče nikdy neopustí klienta — ven jdou jen adresy.</div>
+            <ul class="coins" id="coins-list"><li class="muted">vyber peněženku</li></ul>
+            <div class="row" style="margin-top:8px">
+              <button class="btn ghost" id="btn-coins-refresh"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Obnovit adresy</button>
+            </div>
+            <div class="msg" id="coins-msg"></div>
+          </div>
+          <div class="card">
+            <h3>Jak to funguje</h3>
+            <ul class="checks">
+              <li><b>Příjem</b> — pošli komukoli adresu nebo QR; síť je ZION L1 (stejná jako pool).</li>
+              <li><b>Odeslání</b> — transakci podepisuje <code>zion</code> CLI; klient nikdy nedrží klíč v rendereru.</li>
+              <li><b>Fragmentované UTXO</b> — když odeslání hlásí „too fragmented“, spusť <b>Konsolidovat UTXO</b>.</li>
+            </ul>
+            <div class="hint">Zůstatek se čte přímo z RPC (<code>getUtxos</code>), ne z CLI — proto funguje i bez lokálního nodu.</div>
+          </div>
+        </div>
+        <div class="grid c2" style="margin-top:14px">
+          <div class="card">
+            <h3>Historie transakcí</h3>
+            <div class="row" style="margin-bottom:8px">
+              <button class="btn ghost" id="btn-history-refresh" style="padding:4px 10px;font-size:12px"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Obnovit</button>
+              <span class="hint" id="history-note"></span>
+            </div>
+            <div style="max-height:220px;overflow:auto">
+              <table>
+                <thead><tr><th>Výška</th><th>Tx</th><th>Od → Do</th><th>Částka</th><th>Čas</th></tr></thead>
+                <tbody id="history-body"><tr><td colspan="5" class="muted">vyber peněženku</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Payouty z poolu</h3>
+            <div class="grid c3" id="payout-summary"><div class="muted">—</div></div>
+            <div class="hint" id="payout-note">Nevyplaceno je aktuální zůstatek po posledním payoutu. Historie níže obsahuje i už odeslané nebo čekající výplaty; shares jsou kumulativní.</div>
+            <div style="max-height:180px;overflow:auto;margin-top:8px">
+              <table>
+                <thead><tr><th>Výška</th><th>Částka</th><th>Tx</th></tr></thead>
+                <tbody id="payout-body"><tr><td colspan="3" class="muted">—</td></tr></tbody>
+              </table>
+            </div>
+            <div class="hint" id="payout-fee"></div>
+          </div>
+        </div>
+        <div class="grid c2" style="margin-top:14px">
+          <div class="card">
+            <h3>QTC · Quantus</h3>
+            <div class="hint" id="qtc-balance">—</div>
+            <div style="max-height:200px;overflow:auto;margin-top:8px">
+              <table>
+                <thead><tr><th>Směr</th><th>Částka</th><th>Proti</th><th>Výška</th></tr></thead>
+                <tbody id="qtc-history"><tr><td colspan="4" class="muted">—</td></tr></tbody>
+              </table>
+            </div>
+            <label for="qtc-send-to" style="margin-top:10px">Odeslat QTC na (qz…)</label>
+            <input id="qtc-send-to" placeholder="qz…" />
+            <div class="row" style="margin-top:8px">
+              <input id="qtc-send-amount" type="number" min="0" step="0.000001" placeholder="Částka QTC" style="max-width:160px" />
+              <button class="btn primary" id="btn-qtc-send" style="padding:6px 12px"><svg class="icon icon-sm"><use href="#i-send"/></svg>Odeslat QTC</button>
+            </div>
+            <div class="msg" id="qtc-msg"></div>
+            <div class="hint">Odeslání podepisuje <code>derive_addr</code> — seed jde přes STDIN, nikdy přes argumenty.
+            PRL send zatím není podporován (stejně jako v referenčním agentovi 3.2).</div>
+          </div>
+          <div class="card">
+            <h3>PRL · Pearl</h3>
+            <div class="hint" id="prl-balance">—</div>
+            <div style="max-height:200px;overflow:auto;margin-top:8px">
+              <table>
+                <thead><tr><th>Směr</th><th>Částka</th><th>Tx</th><th>Potvrzení</th></tr></thead>
+                <tbody id="prl-history"><tr><td colspan="4" class="muted">—</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Licence -->
+      <section data-pane="licence">
+        <div class="grid c2">
+          <div class="card">
+            <h3>Licence</h3>
+            <label for="licence-key">Licenční klíč</label>
+            <input id="licence-key" placeholder="ZION-VIP-XXXX-XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" />
+            <div class="row" style="margin-top:10px">
+              <button class="btn primary" id="btn-licence-set"><svg class="icon icon-sm"><use href="#i-key"/></svg>Aktivovat</button>
+              <button class="btn ghost" id="btn-licence-validate"><svg class="icon icon-sm"><use href="#i-shield"/></svg>Ověřit</button>
+            </div>
+            <div class="msg" id="licence-msg"></div>
+            <div class="hint" id="licence-state"></div>
+            <div class="row" style="margin-top:10px">
+              <button class="btn ghost" id="btn-buy-vip"><svg class="icon icon-sm"><use href="#i-external"/></svg>Koupit VIP licenci</button>
+            </div>
+            <div class="hint" style="margin-top:14px">Bez licence jede klient v Public režimu: ZION + dva Boost streamy.
+            VIP odemyká plné GPU streamy, výběr coinů a profit router.</div>
+          </div>
+          <div class="card">
+            <h3>Aktualizace</h3>
+            <div class="hint" id="update-state">—</div>
+            <div class="row" style="margin-top:10px">
+              <button class="btn" id="btn-update-check"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Zkontrolovat</button>
+              <button class="btn ghost" id="btn-update-download"><svg class="icon icon-sm"><use href="#i-download"/></svg>Stáhnout</button>
+              <button class="btn ghost" id="btn-update-install"><svg class="icon icon-sm"><use href="#i-shield"/></svg>Nainstalovat</button>
+            </div>
+            <div class="msg" id="update-msg"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Node (VIP) -->
+      <section data-pane="node">
+        <div class="grid c2">
+          <div class="card">
+            <h3>Lokální node</h3>
+            <p class="hint">
+              Volitelný plný node (ověřuje chain sám). Spotřebuje disk a bandwidth; těžba funguje i bez něj.
+            </p>
+            <div class="row">
+              <button class="btn" id="btn-node-start">Spustit node</button>
+              <button class="btn ghost" id="btn-node-stop">Zastavit</button>
+            </div>
+            <div class="hint" id="node-state">—</div>
+            <div class="msg" id="node-msg"></div>
+          </div>
+          <div class="card">
+            <h3>Detail node</h3>
+            <div class="grid c3" id="node-detail"><div class="muted">Node neběží.</div></div>
+            <div style="max-height:200px;overflow:auto;margin-top:8px">
+              <table>
+                <thead><tr><th>Peer</th><th>Výška</th></tr></thead>
+                <tbody id="node-peers"><tr><td colspan="2" class="muted">—</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Vše (VIP) -->
+      <section data-pane="more">
+        <div class="grid c2">
+          <div class="card">
+            <h3>Ekosystém</h3>
+            <p class="hint">Otevři v okně klienta — těžba běží dál.</p>
+            <div class="row" style="margin-top:10px">
+              <button class="btn" data-app="https://oasis.zionterranova.com"><svg class="icon icon-sm"><use href="#i-rocket"/></svg>ZionEngine · Endurance</button>
+              <button class="btn ghost" data-app="https://oasis.zionterranova.com/nirvana"><svg class="icon icon-sm"><use href="#i-gamepad"/></svg>Nirvana (Pass)</button>
+              <button class="btn ghost" data-app="https://oasis.zionterranova.com/oasis"><svg class="icon icon-sm"><use href="#i-globe"/></svg>OASIS</button>
+              <button class="btn ghost" data-app="https://market.zionterranova.com"><svg class="icon icon-sm"><use href="#i-bag"/></svg>Market</button>
+              <button class="btn ghost" data-app="https://app.zionterranova.com/wallet/multichain"><svg class="icon icon-sm"><use href="#i-link"/></svg>Multichain</button>
+              <button class="btn ghost" data-app="https://app.zionterranova.com/explorer"><svg class="icon icon-sm"><use href="#i-search"/></svg>Explorer</button>
+              <button class="btn ghost" data-app="https://app.zionterranova.com/zion-archive"><svg class="icon icon-sm"><use href="#i-book"/></svg>Archiv</button>
+              <button class="btn ghost" data-app="https://pool.zionterranova.com"><svg class="icon icon-sm"><use href="#i-users"/></svg>Pool</button>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Klient</h3>
+            <p class="hint">VIP edice: plné GPU streamy, výběr coinů a profit router. Peněženka je non-custodial.</p>
+            <div class="row" style="margin-top:10px">
+              <button class="btn ghost" id="btn-more-logs"><svg class="icon icon-sm"><use href="#i-scroll"/></svg>Logy</button>
+              <button class="btn ghost" id="btn-more-update"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Aktualizace</button>
+              <button class="btn ghost" id="btn-more-licence"><svg class="icon icon-sm"><use href="#i-key"/></svg>Licence</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Nastavení -->
+      <section data-pane="settings">
+        <div class="hero compact" data-slot="settings">
+          <div class="hero-text">
+            <span class="kicker">Nastavení</span>
+            <h2>Chování klienta a aktualizace</h2>
+            <p>Tady se mění, jak se aplikace spouští a aktualizuje — plán těžby je v tabu Těžit.</p>
+          </div>
+        </div>
+        <div class="grid c2">
+          <div class="card">
+            <h3>Spouštění a okno</h3>
+            <label class="switch"><input type="checkbox" id="set-autostart" /> Spustit aplikaci po přihlášení</label>
+            <label class="switch"><input type="checkbox" id="set-start-mining" /> Spustit těžbu po otevření aplikace</label>
+            <label class="switch"><input type="checkbox" id="set-tray" /> Zavřením okna schovat do tray (těžba běží dál)</label>
+            <label class="switch"><input type="checkbox" id="set-notifications" /> Oznámení (nález bloku, chyba streamu)</label>
+            <label for="set-language">Jazyk / Language</label>
+            <select id="set-language">
+              <option value="cs">Čeština</option>
+              <option value="en">English</option>
+              <option value="es">Español</option>
+              <option value="pt">Português</option>
+              <option value="fr">Français</option>
+            </select>
+            <div class="msg" id="settings-msg"></div>
+            <div class="hint">Ukončit aplikaci jde z menu v tray; při vypnutí se miner zastaví.</div>
+          </div>
+          <div class="card">
+            <h3>Aktualizace</h3>
+            <label for="set-channel">Kanál</label>
+            <select id="set-channel">
+              <option value="stable">stable — doporučeno</option>
+              <option value="beta">beta — nové funkce dřív</option>
+            </select>
+            <div class="hint">Změna kanálu se projeví při další kontrole (do 6 h) nebo po restartu.</div>
+            <div class="row" style="margin-top:10px">
+              <button class="btn" id="set-update-now"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Zkontrolovat teď</button>
+              <button class="btn ghost" id="set-open-logs"><svg class="icon icon-sm"><use href="#i-scroll"/></svg>Otevřít logy</button>
+            </div>
+            <div class="msg" id="settings-update-msg"></div>
+          </div>
+        </div>
+        <div class="grid c2" style="margin-top:14px">
+          <div class="card">
+            <h3>Diagnostika</h3>
+            <ul class="checks">
+              <li><b>Verze</b> <span class="mono" id="diag-version">—</span> · build <span class="mono" id="diag-build">—</span></li>
+              <li><b>Režim</b> <span id="diag-edition">—</span></li>
+              <li><b>Licence</b> <span id="diag-licence">—</span></li>
+            </ul>
+            <div class="row" style="margin-top:10px">
+              <button class="btn ghost" id="set-reset"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Obnovit výchozí nastavení</button>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Účet (ZIS)</h3>
+            <div class="hint" id="zis-state">—</div>
+            <div class="row" style="margin-top:10px">
+              <button class="btn" id="btn-zis-login-2"><svg class="icon icon-sm"><use href="#i-key"/></svg>Přihlásit</button>
+              <button class="btn ghost" id="btn-zis-logout-2"><svg class="icon icon-sm"><use href="#i-external"/></svg>Odhlásit</button>
+            </div>
+            <div class="hint">Přihlášení se propíše i do oken Market, OASIS a Nirvana
+            (cookie <code>zion_session</code>) — nebudeš se přihlašovat dvakrát.</div>
+            <div class="msg" id="zis-msg-2"></div>
+          </div>
+          <div class="card">
+            <h3>Telemetrie</h3>
+            <div class="hint" id="telemetry-source">—</div>
+            <div class="grid c2" id="telemetry-cards" style="margin-top:8px"></div>
+            <div class="hint">Teploty, příkon a ventilátory čteme z <code>nvidia-smi</code>/<code>rocm-smi</code>.
+            Na macOS Apple Silicon je OS bez rootu nedává — tam zůstává hashrate a VRAM.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- AI chat (Hiran) -->
+      <section data-pane="ai">
+        <div class="hero compact" data-slot="ai">
+          <div class="hero-text">
+            <span class="kicker">AI · Hiran</span>
+            <h2>Zeptat se na ZION</h2>
+            <p>Otázky o síti, těžbě, peněžence a ekosystému — odpovídá model Hiran (AI-native služba).</p>
+          </div>
+        </div>
+        <div class="card">
+          <div id="ai-status" class="hint">Kontroluji dostupnost…</div>
+          <div id="ai-messages" style="max-height:46vh;overflow:auto;display:flex;flex-direction:column;gap:10px;margin:12px 0">
+            <div class="muted" style="font-size:12px">Zatím žádné zprávy. Zkus se zeptat na cokoliv o ZIONu.</div>
+          </div>
+          <div class="row">
+            <input id="ai-input" placeholder="Napiš otázku…" style="flex:1" />
+            <button class="btn primary" id="btn-ai-send"><svg class="icon icon-sm"><use href="#i-send"/></svg>Poslat</button>
+          </div>
+          <div class="hint">Odpovědi generuje lokální model — může trvat i desítky sekund. Identita se neposílá, jen text otázky.</div>
+        </div>
+      </section>
+
+      <!-- Logy -->
+      <section data-pane="logs">
+        <div class="row" style="margin-bottom:10px">
+          <button class="btn ghost" id="btn-logs-open">Otevřít složku logů</button>
+          <button class="btn ghost" id="btn-logs-refresh">Obnovit</button>
+          <button class="btn ghost" id="btn-logs-copy">Kopírovat diagnostiku</button>
+          <span class="hint">Seed ani klíče se do logů nikdy nezapisují.</span>
+        </div>
+        <pre class="logs" id="logs"></pre>
+      </section>
+
+      <!-- O aplikaci -->
+      <section data-pane="about">
+        <div class="grid c2">
+          <div class="card">
+            <h3>O aplikaci</h3>
+            <img
+              id="about-hero"
+              src="./assets/logo.webp"
+              srcset="./assets/logo-m.webp 640w, ./assets/logo.webp 1200w"
+              sizes="(max-width: 900px) 90vw, 640px"
+              width="1200"
+              height="400"
+              alt="ZION 3.3 — schválený kanon loga"
+              style="width:100%; height:auto; border-radius:10px; margin-bottom:10px; display:block;"
+            />
+            <p id="about-text" class="hint"></p>
+            <label class="switch" style="margin-top:12px">
+              <input type="checkbox" id="autostart" />
+              <span>Spouštět po přihlášení do systému</span>
+            </label>
+            <div class="row" style="margin-top:10px">
+              <button class="btn ghost" id="btn-wizard">Spustit průvodce</button>
+              <button class="btn ghost" data-open="https://oasis.zionterranova.com">Web</button>
+              <button class="btn ghost" data-open="https://app.zionterranova.com">Portál</button>
+              <button class="btn ghost" data-open="https://market.zionterranova.com">Market</button>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Účet ZIS (volitelné)</h3>
+            <p class="hint">Přihlášení otevře systémový prohlížeč; token zůstává v OS keychainu.</p>
+            <div class="row">
+              <button class="btn" id="btn-zis-login">Přihlásit</button>
+              <button class="btn ghost" id="btn-zis-logout">Odhlásit</button>
+            </div>
+            <div class="msg" id="zis-msg"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span id="footer-left">ZION TerraNova</span>
+      <span id="footer-right"></span>
+    </footer>
+
+
+    <div class="wizard-backdrop" id="wizard" hidden>
+      <div class="wizard">
+        <h2 id="wiz-title">Vítej v ZIONu</h2>
+        <div class="steps" id="wiz-steps">
+          <span class="on"></span><span></span><span></span><span></span><span></span>
+        </div>
+        <div class="wiz-body">
+          <section data-wiz="1">
+            <p class="big">Těžíš ZION a dostáváš ZION.</p>
+            <p class="hint">
+              Peněženka je non-custodial — obnovovací fráze zůstává v operačním systému
+              (Keychain / Credential Manager / libsecret). Nikdy ji nikomu neposílej.
+            </p>
+            <p class="hint">
+              Těžba spotřebovává elektřinu a zahřívá hardware. Za případné škody
+              nezodpovídáme; provozuješ ji na vlastní odpovědnost.
+            </p>
+          </section>
+          <section data-wiz="2" hidden>
+            <p class="big">Co máš v počítači</p>
+            <div id="wiz-hw" class="hint">Zjišťuji hardware…</div>
+          </section>
+          <section data-wiz="3" hidden>
+            <p class="big">Peněženka</p>
+            <p class="hint">Vytvoř novou (doporučeno) nebo importuj existující frázi.</p>
+            <label for="wiz-wallet-label">Název</label>
+            <input id="wiz-wallet-label" placeholder="hlavní" />
+            <div class="row" style="margin-top:10px">
+              <button class="btn primary" id="wiz-create">Vytvořit peněženku</button>
+              <button class="btn ghost" id="wiz-import">Importovat frázi</button>
+            </div>
+            <div class="msg" id="wiz-wallet-msg"></div>
+          </section>
+          <section data-wiz="4" hidden>
+            <p class="big">Plán těžby</p>
+            <div id="wiz-plan" class="wiz-note"></div>
+            <div id="wiz-streams" class="hint" style="margin-top:10px"></div>
+          </section>
+          <section data-wiz="5" hidden>
+            <p class="big">Hotovo</p>
+            <p class="hint" id="wiz-done-text">Můžeš začít těžit. Vše jde kdykoli změnit v záložce Těžit.</p>
+          </section>
+        </div>
+        <div class="wiz-foot">
+          <button class="btn ghost" id="wiz-back">Zpět</button>
+          <div class="row">
+            <button class="btn ghost" id="wiz-skip">Přeskočit</button>
+            <button class="btn primary" id="wiz-next">Pokračovat</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-backdrop" id="modal" hidden>
+      <div class="modal">
+        <h2 id="modal-title">—</h2>
+        <p class="hint" id="modal-text"></p>
+        <textarea id="modal-secret" readonly hidden></textarea>
+        <div class="row" style="margin-top:14px; justify-content:flex-end">
+          <button class="btn ghost" id="modal-copy" hidden>Kopírovat</button>
+          <button class="btn primary" id="modal-close">Zavřít</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="./app.js"></script>
+  </body>
+</html>

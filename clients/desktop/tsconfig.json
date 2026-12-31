@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "lib": ["ES2022", "DOM"],
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "baseUrl": ".",
+    "paths": {
+      "@zion/sdk": ["../../packages/sdk/src/index.ts"],
+      "@zion/sdk/*": ["../../packages/sdk/src/*"],
+      "@zion/desktop-bridge": ["../../packages/protocol/src/desktop-bridge.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"]
+}

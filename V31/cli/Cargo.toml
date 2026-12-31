@@ -1,0 +1,38 @@
+[package]
+name = "zion-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Unified ZION operator CLI for V31 Mainnet Alpha."
+
+[[bin]]
+name = "zion"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+clap_complete = "4"
+colored = "2"
+crossterm = "0.28"
+dialoguer = "0.11"
+dirs = "5"
+ratatui = "0.30"
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+zion-core = { path = "../L1/core" }
+zion-l1-types = { path = "../L1/types" }
+zion-miner = { path = "../L1/miner", features = ["auxpow"] }
+zion-multichain = { path = "../L2/multichain" }

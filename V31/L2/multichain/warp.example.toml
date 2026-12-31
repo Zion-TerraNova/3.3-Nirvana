@@ -1,0 +1,366 @@
+# Example WARP bridge node configuration.
+# Copy this file to `warp.toml` and fill in real RPC endpoints, contract
+# addresses, and validator keys before running `cargo run -p zion-multichain --bin warpd`.
+#
+# Environment overrides (set in the service EnvironmentFile, NOT here, for real
+# relay keys and deployed contract addresses):
+#   WARP_L1_RPC_URL, WARP_L1_VAULT_ADDRESS
+#   WARP_SOLANA_ZION_MINT, WARP_SOLANA_RELAY_KEY
+#   WARP_TRON_CONTRACT, WARP_TRON_RELAY_KEY
+#   WARP_TON_BRIDGE_ACCOUNT, WARP_TON_RELAY_KEY
+#   WARP_NEAR_BRIDGE_CONTRACT, WARP_NEAR_RELAY_KEY
+#   WARP_CARDANO_ZION_ASSET, WARP_CARDANO_PAYMENT_KEY
+#   WARP_BITCOIN_HTLC_ADDRESS, WARP_BTC_RELAY_KEY
+#   WARP_BTC_SWAP_ENABLED, WARP_BTC_MIN_CONFS, WARP_BTC_MARGIN_BLOCKS,
+#   WARP_BTC_SWAP_POLL_SECS, BITCOIN_NETWORK, WARP_BITCOIN_API,
+#   WARP_BTC_SWAP_ZION_PER_SAT, WARP_BTC_SWAP_QUOTE_TTL_SECS,
+#   WARP_BTC_SWAP_OFFER_KEY
+#   WARP_LN_NODE_URL, WARP_LN_MACAROON
+#   WARP_EVM_RELAY_KEY, WARP_VALIDATOR_KEYS
+#   WARP_L1_RELEASE_KEYS  — comma-separated secp256k1 hex keys used to sign
+#     `submitBridgeUnlock` proofs for inbound (burn → L1 release) transfers.
+#     L1 consensus requires ≥3 distinct pubkeys from
+#     ZION_BRIDGE_VALIDATOR_PUBKEYS. When unset or <3 keys, inbound transfers
+#     hold in AwaitingFinality for the manual `zion-bridge-unlock` fallback.
+#   WARP_L1_RELEASE_IDS   — optional comma-separated validator ids matching
+#     WARP_L1_RELEASE_KEYS (default warp-release-1..n).
+# See V31/L2/multichain/src/warp/adapter/*.rs for the complete env-var surface.
+
+node_id = "warp-node-1"
+listen_addr = "0.0.0.0"
+listen_port = 9333              # WARP API port; DEX API runs on listen_port + 1
+database_path = "data/warp.db"  # multi-chain DB will be <stem>_multichain.db next to this file
+
+quorum = 3
+daily_limit_zion = 10000000      # 10 000 000 ZION per 24h
+timelock_threshold_zion = 1000000 # ZION timelock above 1M
+
+l1_rpc_url = "http://127.0.0.1:9445"  # V31 node RPC; override with ZION_L1_RPC_URL env
+l1_vault_address = "zion1warp_vault_address"
+
+poll_interval_secs = 15
+
+# On-chain vs ledger reconciliation. `excluded_assets` suppresses the alert
+# flag for known-unbacked deprecated/test assets — they still appear in
+# reports. Entries are full asset keys (`chain:ticker:contract`) or a
+# `chain:ticker` prefix matching every contract variant.
+[reconciliation]
+enabled = true
+interval_seconds = 300
+alert_threshold = "1000000"
+excluded_assets = [
+  # "base:tZION",
+]
+
+# DEX execution gates (4.B6). The in-memory `DexRouter` AMM prices against
+# virtual reserves held in process memory — a dev/test engine, not a
+# production settlement path. With `inmemory_amm = false` (the default),
+# `/v1/swap/execute*` fails closed for pairs without an on-chain route
+# (Uniswap V3 `exactInputSingle` via EvmAdapter, or solver intents); quotes
+# stay read-only and still answer.
+[dex]
+inmemory_amm = false
+
+# ENABLED for 3.2.0 Mainnet Stable (Base EVM pilot + ZION L1 source)
+[[chains]]
+name = "base"
+family = "evm"
+enabled = true
+rpc_url = "https://mainnet.base.org"
+contract_address = "0x0c493763d107ab0ABb0aee1Ca3999292d8202bb6"
+finality_blocks = 12
+
+[[chains]]
+name = "zion-l1"
+family = "zion-l1"
+enabled = true
+rpc_url = "http://127.0.0.1:9445"
+contract_address = "zion1warp_vault_address"
+finality_blocks = 60
+
+# DISABLED EVM chains — deploy wZION/bridge contract and set `enabled = true` to activate
+[[chains]]
+name = "arbitrum"
+family = "evm"
+enabled = false
+disabled_reason = "wZION/Bridge contract not deployed on Arbitrum; set contract_address after deployment"
+rpc_url = "https://arb1.arbitrum.io/rpc"
+contract_address = "0x0c493763d107ab0ABb0aee1Ca3999292d8202bb6"
+finality_blocks = 20
+
+[[chains]]
+name = "optimism"
+family = "evm"
+enabled = false
+disabled_reason = "wZION/Bridge contract not deployed on Optimism; set contract_address after deployment"
+rpc_url = "https://mainnet.optimism.io"
+contract_address = "0x0c493763d107ab0ABb0aee1Ca3999292d8202bb6"
+finality_blocks = 20
+
+[[chains]]
+name = "bsc"
+family = "evm"
+enabled = false
+disabled_reason = "wZION/Bridge contract not deployed on BSC; set contract_address after deployment"
+rpc_url = "https://bsc-dataseed.binance.org"
+contract_address = "0x0c493763d107ab0ABb0aee1Ca3999292d8202bb6"
+finality_blocks = 15
+
+[[chains]]
+name = "polygon"
+family = "evm"
+enabled = false
+disabled_reason = "wZION/Bridge contract not deployed on Polygon; set contract_address after deployment"
+rpc_url = "https://polygon-rpc.com"
+contract_address = "0x0c493763d107ab0ABb0aee1Ca3999292d8202bb6"
+finality_blocks = 128
+
+[[chains]]
+name = "avalanche"
+family = "evm"
+enabled = false
+disabled_reason = "wZION/Bridge contract not deployed on Avalanche; set contract_address after deployment"
+rpc_url = "https://api.avax.network/ext/bc/C/rpc"
+contract_address = "0x0c493763d107ab0ABb0aee1Ca3999292d8202bb6"
+finality_blocks = 20
+
+[[chains]]
+name = "robinhood"
+family = "evm"
+enabled = false
+disabled_reason = "wZION/Bridge contract not deployed on Robinhood Chain (Arbitrum Orbit L2, chain_id 4663); set contract_address after deployment"
+rpc_url = "https://rpc.mainnet.chain.robinhood.com"
+contract_address = "0x0c493763d107ab0ABb0aee1Ca3999292d8202bb6"
+finality_blocks = 20
+
+# Robinhood Chain testnet (chain_id 46630) — for pre-mainnet rehearsal:
+# [[chains]]
+# name = "robinhood-testnet"
+# family = "evm"
+# enabled = false
+# rpc_url = "https://rpc.testnet.chain.robinhood.com"
+# finality_blocks = 20
+
+# DISABLED non-EVM chains — deploy contracts / infrastructure and remove `disabled_reason` to activate
+[[chains]]
+name = "solana"
+family = "solana"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in Solana adapter (EVM-only today) — must stay disabled per adapter-parity gate; also SPL mint config pending (WARP_SOLANA_RELAY_KEY + verify mint)"
+rpc_url = "https://api.mainnet-beta.solana.com"
+# ZION SPL token mint address; override with real deployed mint.
+contract_address = "HgfQZpH2JAqPdR3PcP4dEE8WRhznXh1QhJBiiwcHfT8H"
+finality_blocks = 31
+
+[[chains]]
+name = "cardano"
+family = "cardano"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in Cardano adapter (EVM-only today) — must stay disabled per adapter-parity gate; also Plutus minting policy not deployed (contracts/non-evm/cardano/ + WARP_CARDANO_ZION_ASSET)"
+rpc_url = "https://cardano-mainnet.blockfrost.io/api/v0"
+# policy_id (28 bytes) + asset_name "ZION" (4 bytes = 5a494f4e)
+contract_address = "5a71011c726573745a494f4e"
+finality_blocks = 20
+
+[[chains]]
+name = "stellar"
+family = "stellar"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in Stellar adapter (EVM-only today) — must stay disabled per adapter-parity gate; also Soroban distribution + 5/7 validator multi-sig not configured"
+rpc_url = "https://horizon.stellar.org"
+# ZION asset issuer public key.
+contract_address = "GDDXUOJ7ERSHHDMUKS6PBIDSXV2PB5J7GOFOKMHW6BRVAS46CFSPAYJT"
+finality_blocks = 3
+
+[[chains]]
+name = "bitcoin"
+family = "bitcoin"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in Bitcoin adapter (EVM-only today) — must stay disabled per adapter-parity gate; also HTLC watch address not configured (WARP_BITCOIN_HTLC_ADDRESS)"
+rpc_url = "https://mempool.space/api"
+# HTLC / watch address for inbound proofs.
+contract_address = "bc1qplaceholderhtlcaddress"
+finality_blocks = 0
+
+# ── WARP Beta: native ZION↔BTC atomic swaps (BtcSwapFlow) ────────────────────
+# Enabled ONLY via environment — keep disabled until signet E2E passes:
+#   WARP_BTC_SWAP_ENABLED=1        # master switch (default off)
+#   WARP_BTC_RELAY_KEY=<wif>       # relay BTC key (BtcSigner::from_env)
+#   BITCOIN_NETWORK=signet|testnet|bitcoin
+#   WARP_BITCOIN_API=<url>[,<url>...]  # COMMA-SEPARATED failover list.
+#                                # Entries are esplora URLs or a local node:
+#                                #   bitcoind+rpc://user:pass@127.0.0.1:8332/warpwatch
+#                                # (wallet path = watch-only wallet, auto-created
+#                                # + auto-importaddress'd; needs pruned bitcoind
+#                                # only — no txindex/esplora index).
+#   WARP_BITCOIN_IMPORT_SINCE=<unix ts>  # optional: importdescriptors rescan
+#                                # window. Default "now" = no rescan (fresh HTLC
+#                                # addrs). Set to a time BEFORE the operator
+#                                # funding tx if the funding address was already
+#                                # funded when first imported. Imports persist
+#                                # in the wallet file — first import wins.
+#                                # Defaults: mempool.space + blockstream.info
+#                                # (mainnet/testnet). Recommended prod: own
+#                                # bitcoind first, public backends as fallback.
+#   WARP_BTC_MIN_CONFS=2           # confs before counter-locking ZION
+#   WARP_BTC_MARGIN_BLOCKS=36      # CLTV safety margin (~6h)
+#   WARP_BTC_SWAP_POLL_SECS=30     # poll loop interval (min 5)
+#   WARP_BTC_SWAP_MIN_SATS=2000    # min BTC leg size (dust guard)
+#   WARP_BTC_SWAP_MAX_SATS=10000000  # max BTC leg size (0.1 BTC beta cap)
+#   WARP_BTC_SWAP_MAX_ACTIVE=32    # max concurrent non-terminal swaps
+#   WARP_BTC_SWAP_OFFER_TTL_SECS=14400  # seconds an offer may sit in
+#                                # AwaitingUserLock with no user lock evidence
+#                                # before it is Failed (frees the active cap)
+#   WARP_ZION_LOCK_MIN_CONFS=2     # confs required on the user's ZION lock
+#                                # before the operator counter-locks BTC
+#                                # (uses l1_rpc_url for the on-chain check)
+#   WARP_BTC_SWAP_ZION_SECRET=<hex>  # DEDICATED operator ZION wallet (raw
+#                                # Ed25519 secret hex) — RECOMMENDED for
+#                                # production. Without it the operator signs
+#                                # with the shared bridge keyring, which races
+#                                # other spenders on largest-first UTXO
+#                                # selection (observed: double-spend eviction
+#                                # vs the pool payout builder).
+#   WARP_BTC_SWAP_ZION_MNEMONIC    # alternative: BIP39 mnemonic for the
+#                                # dedicated wallet (SECRET wins if both set)
+# The dedicated keyring gets its own ZionL1 adapter + HTLC coordinator, so
+# WARP swap locks/claims never share UTXO selection with the bridge/pool.
+#
+# Signed-quote protocol (public offers):
+#   WARP_BTC_SWAP_ZION_PER_SAT=0   # fixed quote rate: flowers per BTC sat.
+#                                # 0/unset → POST /swaps/btc/quote disabled
+#                                # and /offer stays operator-only via X-Warp-Key.
+#   WARP_BTC_SWAP_QUOTE_TTL_SECS=900  # quote validity window (default 15 min)
+#   WARP_BTC_SWAP_MAX_QUOTE_ZION=<flowers>  # cap on outstanding operator
+#                                # ZION liability (issued quotes + swaps
+#                                # awaiting the operator counter-lock)
+#   WARP_BTC_SWAP_MAX_QUOTE_BTC=<sats> # same cap for the BTC leg
+#                                # (zion_to_btc direction)
+#   WARP_BTC_SWAP_OFFER_KEY=<secret>  # X-Warp-Key header for operator offers
+#                                # (bypasses quotes — keep for admin/test only)
+#   WARP_BTC_SWAP_OFFER_KEY_PREV=<secret>  # previous key, accepted during a
+#                                # rotation grace window; unset after clients
+#                                # migrate. Never enables the endpoint on its
+#                                # own — the primary key must stay configured.
+# Flow: user POSTs /quote {direction, btc_sats} → server returns a signed
+# quote binding (direction, sats, flowers, expiry); user POSTs /offer with
+# the quote embedded. Quotes are Ed25519-signed by the dedicated ZION
+# keyring (domain warp:btc-quote:v1) and replay-protected by the
+# btc_swap_records.quote_id UNIQUE index — one quote opens one swap.
+# API: POST /v1/multichain/swaps/btc/quote, POST /swaps/btc/offer,
+#      GET /swaps/btc/list, GET /swaps/btc/:id, GET /swaps/btc/metrics
+#      (JSON or Prometheus text via Accept: text/plain; the 30s poll loop
+#      also warn!-alerts on stale/near-deadline swaps, max once per 10 min)
+#
+# Preimage at-rest encryption (FIND-002):
+#   ZION_HTLC_PREIMAGE_KEY=<64-hex>  # 32-byte XOR key wrapping revealed
+#                                # preimages in btc_swap_records and the
+#                                # generic HTLC store. Unset → plaintext
+#                                # storage + warn log. Generate once per
+#                                # deployment; rotating requires a rewrap
+#                                # pass over stored records.
+#
+# Capped pilot profile (blocker #11 — apply only after ops sign-off):
+#   WARP_BTC_SWAP_MIN_SATS=10000   # ~0.0001 BTC floor
+#   WARP_BTC_SWAP_MAX_SATS=100000  # 0.001 BTC per-swap pilot cap
+#   WARP_BTC_SWAP_MAX_ACTIVE=4     # small concurrency during pilot
+#   WARP_BTC_MIN_CONFS=3           # pilot: one extra conf over default
+#   WARP_ZION_LOCK_MIN_CONFS=3
+#   WARP_BTC_SWAP_MAX_QUOTE_ZION=<pilot treasury size in flowers>
+#   WARP_BTC_SWAP_MAX_QUOTE_BTC=300000   # total outstanding BTC leg ≤ 0.003
+# Rollback: set WARP_BTC_SWAP_ENABLED=0 + restart; in-flight swaps keep
+# their HTLC refund paths (CLTV expiry) — no funds are stuck by disabling.
+
+# ── Solver network (optional) ───────────────────────────────────────────────
+# Configure this warpd instance as an off-chain intent solver, and/or list
+# trusted independent solvers that the local buyer node can broadcast intents to.
+
+[solver]
+enabled = false
+name = "zion-solver"
+fee_bps = 10
+# api_key = "set-a-strong-shared-secret-here"   # protects /v1/swap/solve
+# advertised_url = "https://solver.example.com" # public URL other buyers can use
+
+# Pre-configured independent solvers known to this buyer node.
+# The buyer will broadcast open intents to each entry concurrently.
+# [[solvers]]
+# name = "independent-solver-1"
+# url = "https://solver1.example.com"
+# reputation = 100
+# api_key = "shared-secret-with-solver1"
+#
+# [[solvers]]
+# name = "independent-solver-2"
+# url = "https://solver2.example.com"
+# reputation = 80
+
+[[chains]]
+name = "cosmos"
+family = "cosmos"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in Cosmos adapter (EVM-only today) — must stay disabled per adapter-parity gate; also CW20 contract not deployed (zion_cw20.rs + WARP_COSMOS_CONTRACT)"
+rpc_url = "https://api.cosmos.network"
+contract_address = "cosmos1placeholder"
+finality_blocks = 3
+
+[[chains]]
+name = "tron"
+family = "tron"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in Tron adapter (EVM-only today) — must stay disabled per adapter-parity gate; also TRC-20 contract not deployed (ZionToken.sol + WARP_TRON_CONTRACT)"
+rpc_url = "https://api.trongrid.io"
+# TRC-20 ZION contract / jetton master.
+contract_address = "TPlaceholderTronContract"
+finality_blocks = 20
+
+[[chains]]
+name = "sui"
+family = "sui"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in Sui adapter (EVM-only today) — must stay disabled per adapter-parity gate; also BCS TransactionData encoding not implemented, Move package not deployed"
+rpc_url = "https://fullnode.mainnet.sui.io:443"
+# Sui package object ID that emits BridgeBurn/BridgeMint events.
+contract_address = "0x2"
+finality_blocks = 3
+
+[[chains]]
+name = "aptos"
+family = "aptos"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in Aptos adapter (EVM-only today) — must stay disabled per adapter-parity gate; also BCS encoding not implemented, Move module not deployed"
+rpc_url = "https://fullnode.mainnet.aptoslabs.com"
+# Bridge account / module publisher.
+contract_address = "0x0000000000000000000000000000000000000000000000000000000000000001"
+finality_blocks = 3
+
+[[chains]]
+name = "near"
+family = "near"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in NEAR adapter (EVM-only today) — must stay disabled per adapter-parity gate; also NEP-141 contract not deployed (zion_token.rs + WARP_NEAR_BRIDGE_CONTRACT)"
+rpc_url = "https://rpc.mainnet.near.org"
+contract_address = "warp.near"
+finality_blocks = 3
+
+[[chains]]
+name = "ton"
+family = "ton"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in TON adapter (EVM-only today) — must stay disabled per adapter-parity gate; also jetton bridge account not configured (WARP_TON_BRIDGE_ACCOUNT + WARP_TON_RELAY_KEY)"
+rpc_url = "https://toncenter.com/api/v2/jsonRPC"
+# TON jetton master address (EQ... / UQ...).
+contract_address = "EQPlaceholderTonJettonMaster"
+finality_blocks = 3
+
+[[chains]]
+name = "lightning"
+family = "lightning"
+enabled = false
+disabled_reason = "No msg_hash replay anchor in Lightning adapter (EVM-only today) — must stay disabled per adapter-parity gate; also requires LND node setup (docker/lightning/ + WARP_LN_NODE_URL + WARP_LN_MACAROON)"
+# LND REST base URL, e.g. "https://localhost:8080".
+rpc_url = "https://localhost:8080"
+# Hex-encoded LND invoice macaroon. In production prefer WARP_LN_MACAROON env var
+# and leave this line empty or set to a placeholder.
+contract_address = "hexmacaroonplaceholder"
+finality_blocks = 0

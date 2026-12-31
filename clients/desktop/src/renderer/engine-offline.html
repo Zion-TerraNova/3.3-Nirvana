@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="cs" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ZionEngine — offline režim klienta</title>
+  <style>
+    :root, [data-theme='dark'] {
+      --bg: #05070c; --surface: rgba(12, 20, 31, 0.9); --border: rgba(231, 170, 75, 0.26);
+      --text: #f0e1be; --muted: #a9b7c6; --accent: #e7aa4b; --ok: #4ade80; --err: #f87171;
+    }
+    [data-theme='parchment'] {
+      --bg: #f0e1be; --surface: rgba(248, 239, 217, 0.92); --border: rgba(157, 90, 18, 0.32);
+      --text: #101c2b; --muted: #435366; --accent: #9d5a12; --ok: #15803d; --err: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: radial-gradient(circle at 50% 0%, rgba(231,170,75,.14), transparent 55%), var(--bg); color: var(--text); font: 15px/1.5 system-ui, sans-serif; padding: 24px; }
+    .card { max-width: 560px; width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 26px 28px; box-shadow: 0 24px 60px -30px rgba(0,0,0,.7); }
+    h1 { margin: 0 0 8px; font-size: 1.4rem; color: var(--accent); }
+    p { color: var(--muted); margin: 0 0 16px; }
+    .row { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 8px; gap: 12px; }
+    .row strong { font-family: ui-monospace, monospace; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+    button { min-height: 44px; padding: 10px 16px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--text); font-weight: 600; cursor: pointer; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #101c2b; }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .ok { color: var(--ok); } .err { color: var(--err); }
+  </style>
+</head>
+<body>
+  <main class="card" aria-live="polite">
+    <h1>ZionEngine je momentálně offline</h1>
+    <p>Hlavní 3D svět se nepodařilo načíst z <code>oasis.zionterranova.com</code>. Tvůj lokální miner běží nezávisle — tady ho můžeš ovládat, nebo otevřít plný nativní panel.</p>
+    <div class="row"><span>Stav mineru</span><strong id="state">—</strong></div>
+    <div class="row"><span>ZION hashrate (lokální)</span><strong id="zhr">0 H/s</strong></div>
+    <div class="row"><span>Celkový hashrate</span><strong id="thr">0 H/s</strong></div>
+    <div class="row"><span>Výplatní adresa</span><strong id="wal">—</strong></div>
+    <div id="msg" role="status"></div>
+    <div class="actions">
+      <button class="primary" id="btn-retry" type="button">Znovu načíst ZionEngine</button>
+      <button id="btn-start" type="button">Spustit těžbu</button>
+      <button id="btn-stop" type="button">Zastavit těžbu</button>
+      <button id="btn-native" type="button">Miner a hardware panel</button>
+    </div>
+  </main>
+  <script>
+    (function () {
+      var api = window.zionMiner;
+      var fmt = function (h) {
+        if (!isFinite(h) || h <= 0) return '0 H/s';
+        if (h >= 1e6) return (h / 1e6).toFixed(2) + ' MH/s';
+        if (h >= 1e3) return (h / 1e3).toFixed(1) + ' kH/s';
+        return Math.round(h) + ' H/s';
+      };
+      var say = function (t, cls) { var el = document.getElementById('msg'); el.textContent = t; el.className = cls || ''; };
+      var render = function (s) {
+        document.documentElement.dataset.theme = s.theme || 'dark';
+        document.getElementById('state').textContent = s.minerState;
+        document.getElementById('zhr').textContent = fmt(s.stats.zionHashrate);
+        document.getElementById('thr').textContent = fmt(s.stats.totalHashrate);
+        var w = s.config.walletAddress || (s.wallets[0] && s.wallets[0].address) || '—';
+        document.getElementById('wal').textContent = w.length > 20 ? w.slice(0, 12) + '…' + w.slice(-8) : w;
+      };
+      if (!api) { say('Most klienta není dostupný. Otevři nativní panel z ikony v liště.', 'err'); return; }
+      api.getState().then(render, function () { say('Stav těžby se nepodařilo načíst.', 'err'); });
+      api.onStats(render);
+      document.getElementById('btn-retry').onclick = function () { api.retryEngine(); };
+      document.getElementById('btn-native').onclick = function () { api.openNativePanel('dash'); };
+      document.getElementById('btn-start').onclick = function () {
+        say('Spouštím těžbu…');
+        api.startMining().then(function (r) {
+          say(r.success ? 'Těžba spuštěna.' : ('Start selhal: ' + (r.error || r.code || 'neznámá chyba')), r.success ? 'ok' : 'err');
+        });
+      };
+      document.getElementById('btn-stop').onclick = function () {
+        api.stopMining().then(function () { say('Těžba zastavena.', 'ok'); });
+      };
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+# Rust toolchain pro workspace V31.
+#
+# Pinováno na konkrétní verzi (ne "stable"), aby build byl reprodukovatelný.
+# 1.100.0 je minimum, které unese `alloy-signer` 1.8.x (MSRV 1.91); release
+# buildy pro Edge stejně běží v `rust:1.97` kontejneru — tohle je pro lokální
+# vývoj a CI, kde by se jinak rozešel rustc mezi stroji.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

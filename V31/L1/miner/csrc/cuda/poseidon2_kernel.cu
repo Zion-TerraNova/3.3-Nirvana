@@ -1,0 +1,758 @@
+// Quantus QPoW mining kernel — port of upstream quantus-miner
+// engine-cuda `mining.cu` (G2, post-optimization revision) onto the
+// Trinity buffer ABI.
+//
+// Buffers (all u32):
+//   results[9]         : [0]=candidate count (atomicAdd), [1..9]=logical
+//                        indices of up to MAX_HITS candidates
+//   prestate[24]       : 12 felts as LE u32 pairs — sponge state after the
+//                        initial external linear layer + round-0 constants,
+//                        covering header + nonce_be[0..56] (host-computed
+//                        `mining_prestate_low64`)
+//   start_nonce[16]    : U512 LE limbs — batch base nonce; only the low 64
+//                        bits advance (host caps batches at the carry)
+//   difficulty_target[16] : U512 LE limbs
+//   dispatch_config[3] : {total_threads, nonces_per_thread, total_nonces}
+//
+// Correctness contract (same as upstream): `reduce128` skips two rare carry
+// corrections (~2^-33 per multiply), so ~1 nonce in 3e6 hashes wrong on the
+// GPU. A wrong hash below target is rejected by the host CPU re-verification;
+// a wrong hash for a valid nonce is simply missed (~3e-7 of solutions).
+
+typedef unsigned int u32;
+typedef unsigned long long u64;
+
+// Tuning knobs — overridable at NVRTC compile time via -D options
+// (QPOW_NVRTC_OPTS / bench harness). Defaults = measured optimum on
+// GTX 1070 Ti (sm_61): (512,2) blocks beat (256,4) by ~7% sustained —
+// same 1024 resident threads/SM and 64-reg budget, larger blocks win on
+// warp scheduling granularity.
+#ifndef QPOW_LB_MAX
+#define QPOW_LB_MAX 512
+#endif
+#ifndef QPOW_LB_MIN
+#define QPOW_LB_MIN 2
+#endif
+// Internal Poseidon2 round loop unroll factor (21 rounds). SM86 measured:
+// 21 beats 3 by ~+0.6% median (150.0 vs 149.3 MH/s, interleaved x3).
+#ifndef QPOW_IUNROLL
+#define QPOW_IUNROLL 21
+#endif
+// External (initial/terminal) 4-round loop unroll factor.
+#ifndef QPOW_EUNROLL
+#define QPOW_EUNROLL 1
+#endif
+// Fused MDS multiply+add in the internal round: one mul128_add_wide per
+// element replaces the mul64wide + add128_wide pair (same lazy reduce,
+// different instruction mix — experimental). Enable via
+// QPOW_NVRTC_OPTS="-DQPOW_FUSED_MDS=1".
+#ifndef QPOW_FUSED_MDS
+#define QPOW_FUSED_MDS 0
+#endif
+
+#define MAX_HITS 8
+
+const u64 P64 = 0xFFFFFFFF00000001ULL;
+const u64 EPS64 = 0xFFFFFFFFULL;
+const u32 EPS32 = 0xFFFFFFFFu;
+
+// Round-constant tables carry one extra zero row (RC_INITIAL's last row holds
+// the first internal constant in slot 0) so the round loops index them
+// without per-round selects.
+__constant__ u64 RC_INTERNAL[23] = {
+    0x97f7798a784ad863ULL, 0xd1d2bf082f60d4f0ULL, 0x69a377a79f9ad206ULL,
+    0xa9d06906a3858e24ULL, 0x295275001eede5b5ULL, 0x5874e441117bd746ULL,
+    0x8a084bbba8ed86ccULL, 0x3defd7645cde6425ULL, 0x3998cfe6871cc137ULL,
+    0x3e52ef8bca48314aULL, 0x964a209f85dc9eccULL, 0x3fcc9ee82cc4577eULL,
+    0x8e79b4a5d0096d6dULL, 0x8492362ad2392556ULL, 0xee72f470262574d6ULL,
+    0x1e0e18496da2444aULL, 0x0f3a74bf215eaac6ULL, 0x1b061b76a1c0ded3ULL,
+    0x192c42d86803d7a6ULL, 0xf6d49ff997ae0260ULL, 0x3ec372e7a0fa3786ULL,
+    0x5538cdf4f23445d3ULL, 0ULL};
+
+__constant__ u64 RC_INITIAL[5][12] = {
+    {0xc002e770975b1607ULL, 0xbca51a8dfe14593aULL, 0x72938dfbe774f7f9ULL,
+     0xe4f2fe29e03234acULL, 0xd5e0ba2f541b6449ULL, 0xec33b868f3cc46c1ULL,
+     0x486dcb55419d475aULL, 0x6c1cb2a358cc24f1ULL, 0xe3f30d509a1436bbULL,
+     0xd9a64f068dca7c29ULL, 0xe59b3f57aabba1aeULL, 0x2a3dd4505b478fdcULL},
+    {0xada1f8dc7676ed25ULL, 0x2711aa8b5509d516ULL, 0x4ae6acd0c9c92897ULL,
+     0x56eb3d6b5256d67aULL, 0x1f7a9d55923bf51eULL, 0x3600427d397a7f68ULL,
+     0xe5076df75b72c3d0ULL, 0xfcd59aa12c6090adULL, 0xcd895e8c68b57a9eULL,
+     0x41df7ef9d730ae3eULL, 0xee3e2b889abe977dULL, 0xd29bb7edbeb9c405ULL},
+    {0x7d5c08eef608e382ULL, 0x89ae889caaf0802cULL, 0xb35a8e976d2af617ULL,
+     0xdb14234eafaf5173ULL, 0x78f04462d48b1c98ULL, 0x265293b0e47ce88aULL,
+     0x999a649b69b9d32fULL, 0x64b0a186698e01d3ULL, 0xee0b22d0dfae8bb8ULL,
+     0x4fd53e50ca04a7eeULL, 0x5762bfe181f25047ULL, 0xf51593e2beb5e3bdULL},
+    {0x1e5e2b5760e32477ULL, 0x622462a1f9aaaeedULL, 0xaa284b3ecdb222aeULL,
+     0x63c8e72f542bf3fcULL, 0x3ba588cacb43b5e0ULL, 0x23eda6f3c99150ddULL,
+     0xaad3bea4baac9a5aULL, 0xe9da8d699b94184aULL, 0xcdb13f4cd93e024cULL,
+     0x902cbd0956f655e3ULL, 0x5b4e40ffc759532fULL, 0xde795c20a2357af7ULL},
+    {0x97f7798a784ad863ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL,
+     0ULL, 0ULL, 0ULL}};
+
+__constant__ u64 RC_TERMINAL[5][12] = {
+    {0x7b72c539e0ea4c6eULL, 0x144573dae2ce9976ULL, 0x802028b68f35fc88ULL,
+     0x6d36c5022c4fe7c2ULL, 0xa205d0ffa9b9def3ULL, 0xf6e7e38b1ea6ba2fULL,
+     0x34f7909ae5258d64ULL, 0xb0464d9d77b97fcaULL, 0x64ddb9d5de7e00a6ULL,
+     0x0ed0d75c27975d97ULL, 0x1cbb36f11127338bULL, 0x6673e505cfd0b6baULL},
+    {0x605f902830872e01ULL, 0x3fd5eb927e95fe4fULL, 0xe81025b5a24c69cdULL,
+     0xf7d0ce75de23f74eULL, 0xf39942b6a8585089ULL, 0x6d808a08f7b71df6ULL,
+     0xf8806b6588f49a8bULL, 0x57df2d8c2a32107aULL, 0x16e7c2074d654a2dULL,
+     0x213de241fcf33835ULL, 0xb0f2b8905a0976f6ULL, 0xd8e3cf2bbd355417ULL},
+    {0xe498691679d9330fULL, 0x763b45d2a3821b28ULL, 0x0908bf65eb0a1f0dULL,
+     0x7691eb2d194b24f4ULL, 0x0e43551233ae13b2ULL, 0x93c393dbfc2fe76fULL,
+     0x98f607485d48cdeaULL, 0xe3d95f30309819c0ULL, 0x1ef581a93eaf6acfULL,
+     0x0b24c1b7a030fca4ULL, 0x624370be5670b327ULL, 0x5f1e28615a11e486ULL},
+    {0xfe04051f909e042bULL, 0x7257e5b147fd3803ULL, 0xe6ae134bb82f2e78ULL,
+     0x5711fd5cf4784511ULL, 0xf83a42660c08c0bcULL, 0x2cd8c96d9a3ce855ULL,
+     0x7d2ffb1bb0e17271ULL, 0x85ae1528caea3811ULL, 0x52a345d5c7adb0b8ULL,
+     0x504c4c51f3faee94ULL, 0xbce34a649cfccaf9ULL, 0xe0a3389266fb6dc9ULL},
+    {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL}};
+
+__constant__ u64 MDS_DIAG[12] = {
+    0xc3b6c08e23ba9300ULL, 0xd84b5de94a324fb6ULL, 0x0d0c371c5b35b84fULL,
+    0x7964f570e7188037ULL, 0x5daf18bbd996604bULL, 0x6743bc47b9595257ULL,
+    0x5528b9362c59bb70ULL, 0xac45e25b7127b68bULL, 0xa2077d7dfbb606b5ULL,
+    0xf3faac6faee378aeULL, 0x0c6388b51545e883ULL, 0xd27dbb6944917b60ULL};
+
+// Sum in [0, 2^64) with a single 2^64 -> EPS fold. The fold itself can only
+// wrap when both inputs are within 2^32 of 2^64, which reducer outputs never
+// are in practice; that case is left uncorrected (see reduce128).
+__device__ __forceinline__ u64 gf64_add(u64 a, u64 b) {
+    u32 a0 = (u32)a, a1 = (u32)(a >> 32), b0 = (u32)b, b1 = (u32)(b >> 32);
+    u32 o0, o1;
+    asm("{\n\t"
+        ".reg .u32 t0, t1, c;\n\t"
+        "add.cc.u32 t0, %2, %4;\n\t"
+        "addc.cc.u32 t1, %3, %5;\n\t"
+        "addc.u32 c, 0, 0;\n\t"
+        "mad.lo.cc.u32 t0, c, %6, t0;\n\t"
+        "madc.hi.u32 t1, c, %6, t1;\n\t"
+        "mov.u32 %0, t0;\n\t"
+        "mov.u32 %1, t1;\n\t"
+        "}"
+        : "=r"(o0), "=r"(o1)
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1), "r"(EPS32));
+    return ((u64)o1 << 32) | (u64)o0;
+}
+
+__device__ __forceinline__ void mul64wide(u64 a, u64 b, u32 &r0, u32 &r1,
+                                          u32 &r2, u32 &r3) {
+    u64 lo = a * b;
+    u64 hi = __umul64hi(a, b);
+    r0 = (u32)lo;
+    r1 = (u32)(lo >> 32);
+    r2 = (u32)hi;
+    r3 = (u32)(hi >> 32);
+}
+
+// 128 -> 64 bit fold using 2^64 = EPS and 2^96 = -1 (mod p):
+//   (r1:r0) + r2*EPS with carry c, then + c*2^32 - (r3 + c).
+// The final borrow and the two 32-bit wraps are deliberately not corrected;
+// each occurs with probability about 2^-33 per multiply on reducer-distributed
+// inputs and shifts the result by +-EPS (mod p). A hash built on a slipped
+// value is simply wrong for that nonce, and the host re-verifies every
+// candidate on the CPU. This is the same trade as a lazy Montgomery reduction:
+// bit-exact results are not required for mining, only for verification.
+__device__ __forceinline__ u64 reduce128(u32 r0, u32 r1, u32 r2, u32 r3) {
+    u32 o0, o1;
+    asm("{\n\t"
+        ".reg .u32 t0, t1, c;\n\t"
+        "mad.lo.cc.u32 t0, %4, %6, %2;\n\t"
+        "madc.hi.cc.u32 t1, %4, %6, %3;\n\t"
+        "addc.u32 c, %5, 0;\n\t"
+        "addc.u32 t1, t1, 0;\n\t"
+        "sub.cc.u32 t0, t0, c;\n\t"
+        "subc.u32 t1, t1, 0;\n\t"
+        "mov.u32 %0, t0;\n\t"
+        "mov.u32 %1, t1;\n\t"
+        "}"
+        : "=r"(o0), "=r"(o1)
+        : "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(EPS32));
+    return ((u64)o1 << 32) | (u64)o0;
+}
+
+__device__ __forceinline__ u64 gf64_mul(u64 a, u64 b) {
+    u32 r0, r1, r2, r3;
+    mul64wide(a, b, r0, r1, r2, r3);
+    return reduce128(r0, r1, r2, r3);
+}
+
+// Three partial products instead of four: (a1:a0)^2 = a0^2 + 2*a0*a1*2^32 + a1^2*2^64.
+__device__ __forceinline__ u64 gf64_sqr(u64 a) {
+    u32 a0 = (u32)a, a1 = (u32)(a >> 32);
+    u64 ll = (u64)a0 * a0;
+    u64 lh = (u64)a0 * a1;
+    u64 hh = (u64)a1 * a1;
+    u64 mid = lh << 1;
+    u32 mid_top = (u32)(lh >> 63);
+    u32 r0 = (u32)ll, r1, r2, r3;
+    asm("{\n\t"
+        ".reg .u32 t0, t1, t2;\n\t"
+        "add.cc.u32 t0, %3, %4;\n\t"
+        "addc.cc.u32 t1, %5, %6;\n\t"
+        "addc.u32 t2, %7, %8;\n\t"
+        "mov.u32 %0, t0;\n\t"
+        "mov.u32 %1, t1;\n\t"
+        "mov.u32 %2, t2;\n\t"
+        "}"
+        : "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"((u32)(ll >> 32)), "r"((u32)mid), "r"((u32)hh),
+          "r"((u32)(mid >> 32)), "r"((u32)(hh >> 32)), "r"(mid_top));
+    return reduce128(r0, r1, r2, r3);
+}
+
+// x^7 with a depth-3 chain: x3 and x4 come from x2 in parallel.
+__device__ __forceinline__ u64 gf64_sbox(u64 x) {
+    u64 x2 = gf64_sqr(x);
+    u64 x3 = gf64_mul(x2, x);
+    u64 x4 = gf64_sqr(x2);
+    return gf64_mul(x4, x3);
+}
+
+__device__ __forceinline__ u64 gf64_canon(u64 a) {
+    return a - ((a >= P64) ? P64 : 0ULL);
+}
+
+struct Wide {
+    u32 l0;
+    u32 l1;
+    u32 h;
+};
+
+__device__ __forceinline__ Wide wide_from(u64 x) {
+    Wide w;
+    w.l0 = (u32)x;
+    w.l1 = (u32)(x >> 32);
+    w.h = 0;
+    return w;
+}
+
+__device__ __forceinline__ void wide_add(Wide &w, u64 x) {
+    u32 x0 = (u32)x, x1 = (u32)(x >> 32);
+    asm("{\n\t"
+        "add.cc.u32 %0, %0, %3;\n\t"
+        "addc.cc.u32 %1, %1, %4;\n\t"
+        "addc.u32 %2, %2, 0;\n\t"
+        "}"
+        : "+r"(w.l0), "+r"(w.l1), "+r"(w.h)
+        : "r"(x0), "r"(x1));
+}
+
+__device__ __forceinline__ void wide_add_wide(Wide &w, const Wide &x) {
+    asm("{\n\t"
+        "add.cc.u32 %0, %0, %3;\n\t"
+        "addc.cc.u32 %1, %1, %4;\n\t"
+        "addc.u32 %2, %2, %5;\n\t"
+        "}"
+        : "+r"(w.l0), "+r"(w.l1), "+r"(w.h)
+        : "r"(x.l0), "r"(x.l1), "r"(x.h));
+}
+
+// A 96-bit lane is a 128-bit value with a zero top word.
+__device__ __forceinline__ u64 wide_reduce(const Wide &w) {
+    return reduce128(w.l0, w.l1, w.h, 0u);
+}
+
+__device__ __forceinline__ void add128_wide(u32 &r0, u32 &r1, u32 &r2,
+                                            u32 &r3, const Wide &w) {
+    asm("{\n\t"
+        "add.cc.u32 %0, %0, %4;\n\t"
+        "addc.cc.u32 %1, %1, %5;\n\t"
+        "addc.cc.u32 %2, %2, %6;\n\t"
+        "addc.u32 %3, %3, 0;\n\t"
+        "}"
+        : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
+        : "r"(w.l0), "r"(w.l1), "r"(w.h));
+}
+
+// a * b + w as a 128-bit value. The three words of the 96-bit addend ride in
+// the 64-bit accumulators of the partial products, so the add costs nothing.
+// Requires b < 2^64 - 2^59 (true for MDS_DIAG) and w.h small, so every partial
+// sum and the total fit.
+__device__ __forceinline__ void mul128_add_wide(u64 a, u64 b, const Wide &w,
+                                                u32 &r0, u32 &r1, u32 &r2,
+                                                u32 &r3) {
+    u32 a0 = (u32)a, a1 = (u32)(a >> 32), b0 = (u32)b, b1 = (u32)(b >> 32);
+    u64 w0 = w.l0, w1 = w.l1, w2 = w.h;
+    asm("{\n\t"
+        ".reg .b64 p0, m, m2, p3;\n\t"
+        ".reg .b32 m0, m1, p0h, p3l, p3h, cw;\n\t"
+        "mad.wide.u32 p0, %4, %6, %8;\n\t"
+        "mad.wide.u32 m, %5, %6, %9;\n\t"
+        "mul.wide.u32 m2, %4, %7;\n\t"
+        "mad.wide.u32 p3, %5, %7, %10;\n\t"
+        "mov.b64 {%0, p0h}, p0;\n\t"
+        "mov.b64 {p3l, p3h}, p3;\n\t"
+        "add.cc.u64 m, m, m2;\n\t"
+        "addc.u32 cw, p3h, 0;\n\t"
+        "mov.b64 {m0, m1}, m;\n\t"
+        "add.cc.u32 %1, p0h, m0;\n\t"
+        "addc.cc.u32 %2, p3l, m1;\n\t"
+        "addc.u32 %3, cw, 0;\n\t"
+        "}"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1), "l"(w0), "l"(w1), "l"(w2));
+}
+
+__device__ __forceinline__ void ext_layer64(u64 *state, const u64 *rc12) {
+    Wide y[12];
+    #pragma unroll
+    for (int chunk = 0; chunk < 3; chunk++) {
+        int o = chunk * 4;
+        u64 x0 = state[o];
+        u64 x1 = state[o + 1];
+        u64 x2 = state[o + 2];
+        u64 x3 = state[o + 3];
+        Wide t01 = wide_from(x0);
+        wide_add(t01, x1);
+        Wide t23 = wide_from(x2);
+        wide_add(t23, x3);
+        Wide t0123 = t01;
+        wide_add_wide(t0123, t23);
+        Wide t01123 = t0123;
+        wide_add(t01123, x1);
+        Wide t01233 = t0123;
+        wide_add(t01233, x3);
+        y[o + 3] = t01233;
+        wide_add(y[o + 3], x0);
+        wide_add(y[o + 3], x0);
+        y[o + 1] = t01123;
+        wide_add(y[o + 1], x2);
+        wide_add(y[o + 1], x2);
+        y[o] = t01123;
+        wide_add_wide(y[o], t01);
+        y[o + 2] = t01233;
+        wide_add_wide(y[o + 2], t23);
+    }
+    Wide sums[4];
+    #pragma unroll
+    for (int k = 0; k < 4; k++) {
+        sums[k] = y[k];
+        wide_add_wide(sums[k], y[k + 4]);
+        wide_add_wide(sums[k], y[k + 8]);
+    }
+    #pragma unroll
+    for (int i = 0; i < 12; i++) {
+        Wide w = y[i];
+        wide_add_wide(w, sums[i % 4]);
+        wide_add(w, rc12[i]);
+        state[i] = wide_reduce(w);
+    }
+}
+
+// Software-pipelined internal round. `x` is this round's S-boxed element 0.
+// Elements 1..11 are summed before x is needed, element 0's output comes out
+// first so the caller can start the next S-box while the other 11 products
+// retire, and the unreduced 96-bit row sum (plus rc0 for element 0) rides in
+// the multiply accumulators. Returns the new element 0; updates state[1..11].
+__device__ __forceinline__ u64 int_round_p(u64 *state, u64 x, u64 rc0) {
+    Wide s = wide_from(state[1]);
+    #pragma unroll
+    for (int i = 2; i < 12; i++) {
+        wide_add(s, state[i]);
+    }
+    wide_add(s, x);
+    Wide s0 = s;
+    wide_add(s0, rc0);
+    u32 r0, r1, r2, r3;
+#if QPOW_FUSED_MDS
+    mul128_add_wide(x, MDS_DIAG[0], s0, r0, r1, r2, r3);
+#else
+    mul64wide(x, MDS_DIAG[0], r0, r1, r2, r3);
+    add128_wide(r0, r1, r2, r3, s0);
+#endif
+    u64 out0 = reduce128(r0, r1, r2, r3);
+    #pragma unroll
+    for (int i = 1; i < 12; i++) {
+#if QPOW_FUSED_MDS
+        mul128_add_wide(state[i], MDS_DIAG[i], s, r0, r1, r2, r3);
+#else
+        mul64wide(state[i], MDS_DIAG[i], r0, r1, r2, r3);
+        add128_wide(r0, r1, r2, r3, s);
+#endif
+        state[i] = reduce128(r0, r1, r2, r3);
+    }
+    return out0;
+}
+
+__device__ __forceinline__ void permute64_after_initial(u64 *state) {
+    #pragma unroll QPOW_EUNROLL
+    for (int r = 0; r < 4; r++) {
+        #pragma unroll
+        for (int i = 0; i < 12; i++) {
+            state[i] = gf64_sbox(state[i]);
+        }
+        ext_layer64(state, RC_INITIAL[r + 1]);
+    }
+    u64 x = gf64_sbox(state[0]);
+    #pragma unroll QPOW_IUNROLL
+    for (int r = 0; r < 21; r++) {
+        x = gf64_sbox(int_round_p(state, x, RC_INTERNAL[r + 1]));
+    }
+    state[0] = int_round_p(state, x, 0ULL);
+    #pragma unroll
+    for (int i = 0; i < 12; i++) {
+        state[i] = gf64_add(state[i], RC_TERMINAL[0][i]);
+    }
+    #pragma unroll QPOW_EUNROLL
+    for (int r = 0; r < 4; r++) {
+        #pragma unroll
+        for (int i = 0; i < 12; i++) {
+            state[i] = gf64_sbox(state[i]);
+        }
+        ext_layer64(state, RC_TERMINAL[r + 1]);
+    }
+}
+
+// Two consecutive permutations from the post-initial-layer prestate: first
+// finishes the nonce-absorb block, second finishes the [1,1] padding block,
+// leaving the state ready for the first squeeze.
+__device__ __forceinline__ void permute64_twice_after_initial(u64 *state) {
+    #pragma unroll 1
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass != 0) {
+            ext_layer64(state, RC_INITIAL[0]);
+        }
+        permute64_after_initial(state);
+        if (pass == 0) {
+            state[0] = gf64_add(state[0], 1ULL);
+            state[1] = gf64_add(state[1], 1ULL);
+        }
+    }
+}
+
+__device__ __forceinline__ u32 bswap32(u32 v) {
+    return __byte_perm(v, 0u, 0x0123u);
+}
+
+// Per-nonce sponge evaluation: copy the shared prestate into `st`, inject
+// the linear image of the nonce's two varying lanes, and run the two
+// permutations needed for the first squeeze. Extracted 1:1 from qpow_mine
+// so tests exercise the exact production nonce path.
+// Midstate copy + nonce injection (the pre-permutation part of
+// eval_nonce_state). Extracted so the dual kernel can inject two
+// independent states before running them through one interleaved
+// permutation pass.
+__device__ __forceinline__ void inject_nonce(const u64 *mid,
+                                             u64 nonce_low, u64 *st) {
+    #pragma unroll
+    for (int i = 0; i < 12; i++) {
+        st[i] = mid[i];
+    }
+    // Sparse inject: the prestate already ran the initial linear layer,
+    // so only the linear image of the two varying lanes (6,7) is added —
+    // x6/x7 are the byte-swapped low 64 bits of the nonce.
+    u64 x6 = (u64)bswap32((u32)(nonce_low >> 32));
+    u64 x7 = (u64)bswap32((u32)nonce_low);
+    u64 x6_2 = x6 + x6;
+    u64 x6_3 = x6_2 + x6;
+    u64 x6_4 = x6_2 + x6_2;
+    u64 x6_6 = x6_3 + x6_3;
+    u64 x7_2 = x7 + x7;
+    u64 x7_3 = x7_2 + x7;
+    u64 x7_4 = x7_2 + x7_2;
+    u64 x7_6 = x7_3 + x7_3;
+    u64 c0 = x6 + x7;
+    u64 c1 = x6_3 + x7;
+    u64 c2 = x6_2 + x7_3;
+    u64 c3 = x6 + x7_2;
+    st[0] = gf64_add(st[0], c0);
+    st[1] = gf64_add(st[1], c1);
+    st[2] = gf64_add(st[2], c2);
+    st[3] = gf64_add(st[3], c3);
+    st[4] = gf64_add(st[4], x6_2 + x7_2);
+    st[5] = gf64_add(st[5], x6_6 + x7_2);
+    st[6] = gf64_add(st[6], x6_4 + x7_6);
+    st[7] = gf64_add(st[7], x6_2 + x7_4);
+    st[8] = gf64_add(st[8], c0);
+    st[9] = gf64_add(st[9], c1);
+    st[10] = gf64_add(st[10], c2);
+    st[11] = gf64_add(st[11], c3);
+}
+
+__device__ __forceinline__ void eval_nonce_state(const u64 *mid,
+                                               u64 nonce_low, u64 *st) {
+    inject_nonce(mid, nonce_low, st);
+    permute64_twice_after_initial(st);
+}
+
+// Dual-state permutation: runs the identical two-pass schedule as
+// permute64_twice_after_initial on states sa/sb, with every step applied
+// to both states adjacently so the compiler interleaves two independent
+// dependency chains (the serial `x` chain in the 21 internal rounds is
+// the main latency source — this is the ILP fix).
+__device__ __forceinline__ void permute64_twice_after_initial_dual(u64 *sa,
+                                                                 u64 *sb) {
+    #pragma unroll 1
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass != 0) {
+            ext_layer64(sa, RC_INITIAL[0]);
+            ext_layer64(sb, RC_INITIAL[0]);
+        }
+        #pragma unroll QPOW_EUNROLL
+        for (int r = 0; r < 4; r++) {
+            #pragma unroll
+            for (int i = 0; i < 12; i++) {
+                sa[i] = gf64_sbox(sa[i]);
+                sb[i] = gf64_sbox(sb[i]);
+            }
+            ext_layer64(sa, RC_INITIAL[r + 1]);
+            ext_layer64(sb, RC_INITIAL[r + 1]);
+        }
+        u64 xa = gf64_sbox(sa[0]);
+        u64 xb = gf64_sbox(sb[0]);
+        #pragma unroll QPOW_IUNROLL
+        for (int r = 0; r < 21; r++) {
+            xa = gf64_sbox(int_round_p(sa, xa, RC_INTERNAL[r + 1]));
+            xb = gf64_sbox(int_round_p(sb, xb, RC_INTERNAL[r + 1]));
+        }
+        sa[0] = int_round_p(sa, xa, 0ULL);
+        sb[0] = int_round_p(sb, xb, 0ULL);
+        #pragma unroll
+        for (int i = 0; i < 12; i++) {
+            sa[i] = gf64_add(sa[i], RC_TERMINAL[0][i]);
+            sb[i] = gf64_add(sb[i], RC_TERMINAL[0][i]);
+        }
+        #pragma unroll QPOW_EUNROLL
+        for (int r = 0; r < 4; r++) {
+            #pragma unroll
+            for (int i = 0; i < 12; i++) {
+                sa[i] = gf64_sbox(sa[i]);
+                sb[i] = gf64_sbox(sb[i]);
+            }
+            ext_layer64(sa, RC_TERMINAL[r + 1]);
+            ext_layer64(sb, RC_TERMINAL[r + 1]);
+        }
+        if (pass == 0) {
+            sa[0] = gf64_add(sa[0], 1ULL);
+            sa[1] = gf64_add(sa[1], 1ULL);
+            sb[0] = gf64_add(sb[0], 1ULL);
+            sb[1] = gf64_add(sb[1], 1ULL);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(QPOW_LB_MAX, QPOW_LB_MIN) qpow_mine(
+    u32 *results,
+    const u32 *prestate,
+    const u32 *start_nonce,
+    const u32 *difficulty_target,
+    const u32 *dispatch_config) {
+    u32 thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 total_threads = dispatch_config[0];
+    u32 nonces_per_thread = dispatch_config[1];
+    u32 total_nonces = dispatch_config[2];
+    if (thread_id >= total_threads) {
+        return;
+    }
+    u32 base_index = thread_id * nonces_per_thread;
+
+    u64 mid[12];
+    #pragma unroll
+    for (int i = 0; i < 12; i++) {
+        mid[i] = ((u64)prestate[2 * i + 1] << 32) | (u64)prestate[2 * i];
+    }
+    u32 tgt_hi[8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        tgt_hi[i] = difficulty_target[8 + i];
+    }
+    u64 nonce_base_low = ((u64)start_nonce[1] << 32) | (u64)start_nonce[0];
+
+    #pragma unroll
+    for (u32 j = 0; j < nonces_per_thread; j++) {
+        u32 logical_index = base_index + j;
+        if (logical_index >= total_nonces) {
+            break;
+        }
+        u64 st[12];
+        eval_nonce_state(mid, nonce_base_low + (u64)logical_index, st);
+
+        // First squeeze = the most significant 256 bits of the 64-byte BE
+        // hash; compare them against the target high half and pay for the
+        // second squeeze only on candidates (host re-verifies fully anyway).
+        u32 first[8];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            u64 c = gf64_canon(st[i]);
+            first[2 * i] = (u32)(c & EPS64);
+            first[2 * i + 1] = (u32)(c >> 32);
+        }
+        u32 cmp = 0u;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            u32 h = bswap32(first[i]);
+            u32 t = tgt_hi[7 - i];
+            if (h != t) {
+                cmp = (h > t) ? 1u : 2u;
+                break;
+            }
+        }
+        if (cmp == 1u) {
+            continue;
+        }
+        // Record the candidate and keep going: no thread ever stops early, so
+        // a launch always evaluates its whole rectangle. The host recomputes
+        // and verifies every recorded index on the CPU.
+        u32 slot = atomicAdd(&results[0], 1u);
+        if (slot < MAX_HITS) {
+            results[1 + slot] = logical_index;
+        }
+    }
+}
+
+// Single-nonce variant — host selects it ONLY when nonces_per_thread==1
+// (ZION_QPOW_SINGLE_NONCE=1 opt-in, default off): one nonce per thread, so
+// the mid[] staging array, the j-loop and the pre-permutation target words
+// are never materialized. Same buffers/ABI, same first-squeeze +
+// strict-prefix compare + atomic candidate record as qpow_mine.
+extern "C" __global__ void __launch_bounds__(QPOW_LB_MAX, QPOW_LB_MIN) qpow_mine_single_nonce(
+    u32 *results,
+    const u32 *prestate,
+    const u32 *start_nonce,
+    const u32 *difficulty_target,
+    const u32 *dispatch_config) {
+    u32 thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 total_threads = dispatch_config[0];
+    u32 total_nonces = dispatch_config[2];
+    u32 logical_index = thread_id;
+    if (logical_index >= total_threads || logical_index >= total_nonces) {
+        return;
+    }
+    u64 nonce_base_low = ((u64)start_nonce[1] << 32) | (u64)start_nonce[0];
+    u64 st[12];
+    #pragma unroll
+    for (int i = 0; i < 12; i++) {
+        st[i] = ((u64)prestate[2 * i + 1] << 32) | (u64)prestate[2 * i];
+    }
+    // In-place aliasing is valid: eval_nonce_state copies mid[0..12] into
+    // st before reading anything else, so the self-copy elides when
+    // inlined (verified by the in-place first-squeeze probe).
+    eval_nonce_state(st, nonce_base_low + (u64)logical_index, st);
+
+    // Target high words are only needed on the post-permutation compare —
+    // loaded here so they are not retained across the permutation.
+    u32 tgt_hi[8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        tgt_hi[i] = difficulty_target[8 + i];
+    }
+    u32 first[8];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        u64 c = gf64_canon(st[i]);
+        first[2 * i] = (u32)(c & EPS64);
+        first[2 * i + 1] = (u32)(c >> 32);
+    }
+    u32 cmp = 0u;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        u32 h = bswap32(first[i]);
+        u32 t = tgt_hi[7 - i];
+        if (h != t) {
+            cmp = (h > t) ? 1u : 2u;
+            break;
+        }
+    }
+    if (cmp == 1u) {
+        return;
+    }
+    u32 slot = atomicAdd(&results[0], 1u);
+    if (slot < MAX_HITS) {
+        results[1 + slot] = logical_index;
+    }
+}
+
+// ILP2 variant — host selects it ONLY when ZION_QPOW_ILP2=1 (opt-in,
+// default off) AND nonces_per_thread==2: each thread evaluates two
+// nonces through permute64_twice_after_initial_dual, whose two
+// independent sponge chains interleave instruction streams and hide the
+// serial internal-round `x` latency. Same buffers/ABI; candidate indices
+// and compare semantics identical to qpow_mine.
+extern "C" __global__ void __launch_bounds__(QPOW_LB_MAX, QPOW_LB_MIN) qpow_mine_dual(
+    u32 *results,
+    const u32 *prestate,
+    const u32 *start_nonce,
+    const u32 *difficulty_target,
+    const u32 *dispatch_config) {
+    u32 thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    u32 total_threads = dispatch_config[0];
+    u32 total_nonces = dispatch_config[2];
+    if (thread_id >= total_threads) {
+        return;
+    }
+    u32 idx0 = thread_id * 2u;
+    u32 idx1 = idx0 + 1u;
+    if (idx0 >= total_nonces) {
+        return;
+    }
+    u64 nonce_base_low = ((u64)start_nonce[1] << 32) | (u64)start_nonce[0];
+
+    u64 mid[12];
+    #pragma unroll
+    for (int i = 0; i < 12; i++) {
+        mid[i] = ((u64)prestate[2 * i + 1] << 32) | (u64)prestate[2 * i];
+    }
+    u64 st0[12];
+    u64 st1[12];
+    inject_nonce(mid, nonce_base_low + (u64)idx0, st0);
+    inject_nonce(mid, nonce_base_low + (u64)idx1, st1);
+    permute64_twice_after_initial_dual(st0, st1);
+
+    u32 tgt_hi[8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        tgt_hi[i] = difficulty_target[8 + i];
+    }
+    // Per-state first-squeeze compare — same strict-prefix rule as
+    // qpow_mine; idx1 is only recorded when in range. Written twice
+    // explicitly: a runtime st0/st1 pointer select would demote the
+    // states from registers to local memory.
+    u32 first[8];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        u64 c = gf64_canon(st0[i]);
+        first[2 * i] = (u32)(c & EPS64);
+        first[2 * i + 1] = (u32)(c >> 32);
+    }
+    u32 cmp = 0u;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        u32 h = bswap32(first[i]);
+        u32 t = tgt_hi[7 - i];
+        if (h != t) {
+            cmp = (h > t) ? 1u : 2u;
+            break;
+        }
+    }
+    if (cmp != 1u) {
+        u32 slot = atomicAdd(&results[0], 1u);
+        if (slot < MAX_HITS) {
+            results[1 + slot] = idx0;
+        }
+    }
+    if (idx1 < total_nonces) {
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            u64 c = gf64_canon(st1[i]);
+            first[2 * i] = (u32)(c & EPS64);
+            first[2 * i + 1] = (u32)(c >> 32);
+        }
+        cmp = 0u;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            u32 h = bswap32(first[i]);
+            u32 t = tgt_hi[7 - i];
+            if (h != t) {
+                cmp = (h > t) ? 1u : 2u;
+                break;
+            }
+        }
+        if (cmp != 1u) {
+            u32 slot = atomicAdd(&results[0], 1u);
+            if (slot < MAX_HITS) {
+                results[1 + slot] = idx1;
+            }
+        }
+    }
+}

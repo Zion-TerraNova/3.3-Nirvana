@@ -1,0 +1,54 @@
+{
+  "name": "@zion/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./zis": "./src/zis-client.ts",
+    "./electron-storage": "./src/storage-electron.ts",
+    "./migration-seal": "./src/migration-seal.ts",
+    "./pqc": "./src/pqc.ts",
+    "./qzion-address": "./src/qzion-address.ts",
+    "./wallet-secret": "./src/wallet-secret.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.0.1",
+    "@noble/hashes": "^2.0.1",
+    "@noble/post-quantum": "^0.7.1",
+    "@scure/bip39": "^2.0.1",
+    "ethers": "^6.17.0"
+  },
+  "peerDependencies": {
+    "@ledgerhq/hw-app-ada": "^6",
+    "@ledgerhq/hw-transport-webhid": "^6",
+    "@ledgerhq/hw-transport-webusb": "^6",
+    "@trezor/connect": "^9",
+    "@trezor/connect-mobile": "^9",
+    "@trezor/connect-web": "^9"
+  },
+  "peerDependenciesMeta": {
+    "@ledgerhq/hw-app-ada": {
+      "optional": true
+    },
+    "@ledgerhq/hw-transport-webhid": {
+      "optional": true
+    },
+    "@ledgerhq/hw-transport-webusb": {
+      "optional": true
+    },
+    "@trezor/connect": {
+      "optional": true
+    },
+    "@trezor/connect-mobile": {
+      "optional": true
+    },
+    "@trezor/connect-web": {
+      "optional": true
+    }
+  }
+}

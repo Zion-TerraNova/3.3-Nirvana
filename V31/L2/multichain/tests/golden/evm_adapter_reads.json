@@ -1,0 +1,47 @@
+[
+  {
+    "method": "eth_blockNumber",
+    "params": []
+  },
+  {
+    "method": "eth_getBalance",
+    "params": [
+      "0x2222222222222222222222222222222222222222",
+      "latest"
+    ]
+  },
+  {
+    "method": "eth_blockNumber",
+    "params": []
+  },
+  {
+    "method": "eth_blockNumber",
+    "params": []
+  },
+  {
+    "method": "eth_getLogs",
+    "params": [
+      {
+        "address": "0x0c493763d107ab0abb0aee1ca3999292d8202bb6",
+        "fromBlock": "0x0",
+        "toBlock": "0x64",
+        "topics": [
+          "0x179dc3b748531271bc8b650b06312455d746350b674ae8d67d0f8b0ecf1212fb"
+        ]
+      }
+    ]
+  },
+  {
+    "method": "eth_getLogs",
+    "params": [
+      {
+        "address": "0x0c493763d107ab0abb0aee1ca3999292d8202bb6",
+        "fromBlock": "0x0",
+        "toBlock": "0x64",
+        "topics": [
+          "0x8cdec0998fb3f56ef2a52b69b6e7b0afee5e8f8a9d469640330558e7e21e5de6"
+        ]
+      }
+    ]
+  }
+]

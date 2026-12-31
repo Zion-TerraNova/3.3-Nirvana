@@ -1,0 +1,44 @@
+{
+  "name": "zion-desktop",
+  "version": "3.3.9",
+  "description": "ZION Desktop — jeden Electron klient, edice VIP + Public (build flag).",
+  "homepage": "https://zionterranova.com",
+  "license": "MIT",
+  "private": true,
+  "main": "dist/main/index.cjs",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "bundle": "node scripts/bundle.mjs",
+    "icons": "bash scripts/make-icons.sh",
+    "start": "node scripts/start.mjs vip",
+    "start:public": "node scripts/start.mjs public",
+    "resources": "node scripts/fill-resources.mjs",
+    "build:resources": "npm run resources",
+    "srb": "node scripts/install-srb.mjs",
+    "verify": "npm run typecheck && npm test && npm run bundle",
+    "dist": "node scripts/dist.mjs vip",
+    "dist:public": "node scripts/dist.mjs public",
+    "dist:mac": "node scripts/dist.mjs vip --mac --publish never",
+    "dist:win": "node scripts/dist.mjs vip --win --publish never",
+    "dist:linux": "node scripts/dist.mjs vip --linux --publish never",
+    "dist:public:mac": "node scripts/dist.mjs public --mac --publish never",
+    "dist:public:win": "node scripts/dist.mjs public --win --publish never",
+    "dist:public:linux": "node scripts/dist.mjs public --linux --publish never",
+    "dist:matrix": "npm run dist:mac && npm run dist:win && npm run dist:linux",
+    "dist:public:matrix": "npm run dist:public:mac && npm run dist:public:win && npm run dist:public:linux",
+    "smoke": "electron . --smoke",
+    "verify:full": "npm run typecheck && npm test && npm run bundle && npm run smoke"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.3",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "electron": "^39.2.7",
+    "electron-builder": "^26.0.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
+  }
+}

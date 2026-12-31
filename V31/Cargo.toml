@@ -1,0 +1,99 @@
+[workspace]
+members = [
+    "L1/types",
+    "L1/cosmic-harmony",
+    "L1/archive/cosmic-harmony-v3",
+    "L1/core",
+    "L1/miner",
+    "L1/native-ffi",
+    "L1/pool",
+    "L2/multichain",
+    "L2/dao",
+    "L3/ncl",
+    "L3/ai-native",
+    "L3/hiran-gateway",
+    "L4/oasis",
+    "L5/free-world",
+    "L6/issobella",
+    "smoke",
+    "sdk",
+    "cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "3.3.0-beta-stable"
+edition = "2021"
+license = "MIT"
+authors = ["Yose144"]
+
+[workspace.dependencies]
+alloy-consensus = "=1.8.3"
+alloy-dyn-abi = "1.7.3"
+alloy-eips = "=1.8.3"
+alloy-primitives = "1.7.3"
+alloy-provider = { version = "=1.8.3", default-features = false, features = ["reqwest", "reqwest-rustls-tls"] }
+alloy-rpc-client = "=1.8.3"
+alloy-rpc-types-eth = "=1.8.3"
+alloy-signer = "=1.8.3"
+alloy-signer-local = { version = "=1.8.3", features = ["mnemonic"] }
+alloy-sol-types = "1.7.3"
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.7", features = ["macros", "ws"] }
+base64 = "0.22"
+blake2 = "0.10"
+blake3 = "1"
+bs58 = "0.5"
+bip39 = "2.0"
+bitcoin = { version = "0.31", default-features = false, features = ["std", "secp-recovery"] }
+aes = "=0.9.1"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
+hex = "0.4"
+k256 = { version = "0.14", features = ["ecdsa"] }
+qp-poseidon-core = "3.1.0"
+num-bigint = "0.4"
+num-traits = "0.2"
+rand = "0.8"
+reqwest = { version = "0.12", features = ["json", "blocking", "rustls-tls", "stream"], default-features = false }
+ripemd = "0.1"
+rlp = "0.5"
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sha3 = "0.10"
+stellar-strkey = "0.0.8"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tower = "0.4"
+tower-http = { version = "0.5", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+zeroize = { version = "1", features = ["derive"] }
+rayon = "1"
+num_cpus = "1"
+
+zion-core = { path = "L1/core" }
+zion-cosmic-harmony = { path = "L1/cosmic-harmony" }
+zion-l1-types = { path = "L1/types" }
+zion-miner = { path = "L1/miner" }
+zion-pool = { path = "L1/pool" }
+zion-multichain = { path = "L2/multichain" }
+zion-ncl = { path = "L3/ncl" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev.package.zion-multichain]
+opt-level = 1

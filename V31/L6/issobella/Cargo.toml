@@ -1,0 +1,36 @@
+[package]
+name = "zion-issobella"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "ZION V31 L6 — Issobella: orbital observatory, space missions, research station, satellite mesh network"
+
+[dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
+anyhow = { workspace = true }
+blake3 = { workspace = true }
+chrono = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+zion-core = { workspace = true }
+
+[dev-dependencies]
+# axum 0.7 implementuje tower::Service z 0.5; pro testy routeru přes oneshot.
+tower = { version = "0.5", features = ["util"] }
+
+[[bin]]
+name = "zion-issobella"
+path = "src/main.rs"
