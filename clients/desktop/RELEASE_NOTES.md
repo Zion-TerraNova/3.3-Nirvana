@@ -1,4 +1,4 @@
-# ZION Boost Miner / ZION Desktop 3.3.10
+# ZION Boost Miner / ZION Desktop 3.3.11
 
 Dvě edice jednoho klienta. **Boost je zdarma** a těží ZION; **VIP** přidává plné
 GPU streamy, výběr coinů a profit router. Kód je jeden, edice se liší jen
@@ -8,7 +8,15 @@ konfigurací buildu.
 > Authenticode, systém proto při prvním spuštění zobrazí varování. Ověřte si
 > `SHA256SUMS.txt` u vydání.
 
-## Co je nového proti 3.3.8 a 3.3.9
+## Opravy v 3.3.11
+
+- **macOS: aplikace už nehlásí „je poškozená“.** Balíčky nesly neplatný podpis.
+- **Windows: miner se spustí i bez ovladače grafiky** a těží na procesoru.
+- Miner neposílá po zadrhnutí sítě podíly nad limit poolu a po ukončení skončí
+  do pěti vteřin.
+
+## Co přinesla verze 3.3.10
+
 
 - **VRSC na procesoru zase funguje.** Verus 4. 12. 2026 přešel na VerusHash 2.3
   a starší miner od té doby dostával samé odmítnuté podíly.
@@ -26,7 +34,23 @@ konfigurací buildu.
   s CUDA nespadne na PC bez karty NVIDIA.
 - **Roztříštěná peněženka.** Když platba potřebuje víc vstupů, než se vejde do
   jedné transakce, klient to řekne a poradí místo „insufficient funds“.
-- **Terminálový miner** je součástí vydání jako `zion-miner-3.3.10-…`.
+- **Terminálový miner** je součástí vydání jako `zion-miner-3.3.11-…`.
+
+### In English
+
+- **3.3.11, macOS:** the app no longer opens with "is damaged"; its signature was
+  broken. Allow it once in System Settings, Privacy & Security.
+- **3.3.11, Windows:** the miner also starts without a graphics driver.
+
+- **VRSC on the CPU works again** (VerusHash 2.3, required since 4 Dec 2026).
+- **ZION: every share found is submitted**, and several cards mine independently.
+- **QTC on AMD RX 5600/5700** is about 20 % faster with our own kernel.
+- **Honest speed:** ZION is measured in kH/s. Older versions showed far too much.
+- **Automatic updates** of the free edition work again on Windows and Linux.
+- **Starts on a clean PC:** no Visual C++ runtime, `libOpenCL` included on Linux
+  (glibc 2.35 or newer).
+- **Terminal miner** included as `zion-miner-3.3.11-…`.
+- Packages are unsigned beta. Verify them against `SHA256SUMS.txt`.
 
 ## Edice
 
@@ -46,8 +70,9 @@ externích coinů ani pool URL.
 
 ## Instalace
 
-**macOS** — otevřete `.dmg`, přetáhněte aplikaci do Applications. Při prvním
-spuštění: pravý klik → Otevřít (kvůli nepodepsanému buildu).
+**macOS** — otevřete `.dmg`, přetáhněte aplikaci do Applications a spusťte ji.
+Systém napoprvé odmítne neověřeného vývojáře. Otevřete Nastavení systému →
+Soukromí a zabezpečení a dole zvolte „Přesto otevřít“.
 
 **Windows** — spusťte `.exe` (NSIS). SmartScreen může vyžadovat
 „More info → Run anyway".

@@ -19,6 +19,47 @@ pub fn is_supported_l1_address(address: &str) -> bool {
 }
 
 pub const FLOWERS_PER_ZION: u64 = 1_000_000;
+
+/// Jeden UTXO z `getUtxos` — jen to, co potřebuje váha hlasu.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SnapshotUtxo {
+    pub amount: u64,
+    pub block_height: u64,
+}
+
+/// Váha k bloku `height`: součet **dosud neutracených** mincí vzniklých nejpozději
+/// v tomto bloku.
+///
+/// L1 `getBalanceAtHeight` na v31 uzlu vrací vždy nulu (čte prázdnou tabulku V3
+/// a UTXO model nezná), proto se váha počítá z UTXO. Je to spodní odhad zůstatku:
+/// mince utracené po snapshotu se nepočítají a převedené mince mají novější blok,
+/// takže s nimi nejde hlasovat podruhé z jiné adresy.
+pub fn balance_at(utxos: &[SnapshotUtxo], height: u64) -> u64 {
+    utxos
+        .iter()
+        .filter(|utxo| utxo.block_height <= height)
+        .fold(0, |sum, utxo| sum.saturating_add(utxo.amount))
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{balance_at, SnapshotUtxo};
+
+    fn utxo(amount: u64, block_height: u64) -> SnapshotUtxo {
+        SnapshotUtxo {
+            amount,
+            block_height,
+        }
+    }
+
+    #[test]
+    fn counts_only_coins_that_existed_at_the_snapshot() {
+        let utxos = [utxo(5, 10), utxo(7, 100), utxo(1000, 101)];
+        assert_eq!(balance_at(&utxos, 100), 12);
+        assert_eq!(balance_at(&utxos, 9), 0);
+        assert_eq!(balance_at(&[], 100), 0);
+    }
+}
 /// DAO treasury = genesis premine slots 7+8 (1.0B + 0.5B ZION).
 pub const DAO_TREASURY_TOTAL: u128 = 1_500_000_000_u128 * FLOWERS_PER_ZION as u128;
 pub const DAO_TREASURY_UNLOCK_HEIGHT: u64 = 144_000;

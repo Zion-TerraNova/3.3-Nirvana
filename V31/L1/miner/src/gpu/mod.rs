@@ -2933,6 +2933,19 @@ pub(crate) fn safe_platform_list() -> Vec<ocl::Platform> {
 /// The loader can report nothing for a moment while it is still waking up.
 #[cfg(feature = "gpu-opencl")]
 fn opencl_driver_present() -> bool {
+    // The miner loads OpenCL.dll lazily (build.rs); calling into it while it is
+    // missing would end the process.
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryA(name: *const u8) -> *mut std::ffi::c_void;
+        }
+        // SAFETY: the name is a NUL-terminated string.
+        if unsafe { LoadLibraryA(b"OpenCL.dll\0".as_ptr()) }.is_null() {
+            return false;
+        }
+    }
     (0..5).any(|attempt| {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(50));

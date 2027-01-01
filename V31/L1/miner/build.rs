@@ -203,6 +203,14 @@ fn main() {
             );
         }
 
+        // Windows has OpenCL.dll only with a graphics driver. Load it on first
+        // use, so the miner starts without one; see `opencl_driver_present`.
+        #[cfg(target_os = "windows")]
+        if is_msvc {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:OpenCL.dll");
+            println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        }
+
         // Ensure OpenCL is linked after all miner objects on Linux.
         #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {

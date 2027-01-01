@@ -154,6 +154,23 @@ impl GovernanceRuntime {
                 self.voting.load_vote(vote);
             }
 
+            // Timelock žije jen v paměti; bez obnovy by schválený návrh po
+            // restartu nešel provést ani zrušit.
+            if let (ProposalStatus::Passed, Some(ends_at)) =
+                (proposal.status, proposal.timelock_ends_at)
+            {
+                let hours = i64::from(self.config.timelock_hours);
+                self.timelocks.insert(
+                    id,
+                    Timelock {
+                        proposal_id: id,
+                        started_at: ends_at - chrono::Duration::hours(hours),
+                        ends_at,
+                        executed: false,
+                    },
+                );
+            }
+
             self.proposals.insert(id, proposal);
             self.next_proposal_id = self.next_proposal_id.max(id + 1);
         }
@@ -1553,6 +1570,37 @@ mod tests {
         // Restart: a fresh runtime on the same DB replays the applied value.
         let rt2 = make_runtime().with_db(std::sync::Arc::clone(&db));
         assert_eq!(rt2.config().quorum_percent, 15.0);
+    }
+
+    #[test]
+    fn test_passed_proposal_keeps_its_timelock_after_restart() {
+        use std::sync::Mutex as StdMutex;
+        let db = crate::db::DaoDb::in_memory().unwrap();
+        let db = std::sync::Arc::new(StdMutex::new(db));
+        let mut rt = make_runtime().with_db(std::sync::Arc::clone(&db));
+        let id = make_parameter_proposal(&mut rt);
+        rt.cast_vote(
+            id,
+            "zion1voter1".into(),
+            VoteChoice::Yes,
+            900_000_000 * FLOWERS_PER_ZION,
+            None,
+        )
+        .unwrap();
+        rt.proposals.get_mut(&id).unwrap().voting_ends_at =
+            Utc::now() - chrono::Duration::seconds(1);
+        rt.tally_proposal(id).unwrap();
+
+        let mut restarted = make_runtime().with_db(std::sync::Arc::clone(&db));
+        restarted.load_from_db().unwrap();
+        // Timelock běží dál, takže předčasné provedení se odmítne ze správného důvodu.
+        assert!(matches!(
+            restarted.execute_proposal(id),
+            Err(DaoError::TimelockActive { .. })
+        ));
+        restarted.timelocks.get_mut(&id).unwrap().ends_at =
+            Utc::now() - chrono::Duration::seconds(1);
+        restarted.execute_proposal(id).unwrap();
     }
 
     /// Drive a proposal through vote → tally → timelock-expiry → execute.

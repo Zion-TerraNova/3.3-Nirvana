@@ -274,11 +274,14 @@ fn main() -> Result<()> {
     // stack ("thread 'tokio-rt-worker' has overflowed its stack"), aborting
     // the whole miner on dual-GPU rigs. Sized generously so released P&P
     // binaries work on consumer NVIDIA OpenCL drivers without env tweaks.
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(32 * 1024 * 1024)
-        .build()?
-        .block_on(run())
+        .build()?;
+    let result = runtime.block_on(run());
+    // Dropping the runtime would wait for the current GPU and CPU batches.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(3));
+    result
 }
 
 async fn run() -> Result<()> {
@@ -876,6 +879,15 @@ async fn run() -> Result<()> {
             warn!("ctrl-c handler error: {e}");
         }
         let _ = shutdown_tx.send(true);
+        // A busy stream must not keep the process alive.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            #[cfg(feature = "tui")]
+            if tui_enabled {
+                zion_miner::tui::restore_terminal();
+            }
+            std::process::exit(0);
+        });
     });
 
     // V3 Trinity mode: all 3 streams through a single V3 protocol connection.

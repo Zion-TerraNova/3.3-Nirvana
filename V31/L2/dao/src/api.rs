@@ -62,7 +62,10 @@ use crate::runtime::GovernanceRuntime;
 use crate::simulation;
 use crate::treasury::TreasuryOperation;
 use crate::treasury_tx;
-use crate::types::{VoteChoice, DAO_TREASURY_TOTAL, DAO_TREASURY_UNLOCK_HEIGHT, FLOWERS_PER_ZION};
+use crate::types::{
+    balance_at, SnapshotUtxo, VoteChoice, DAO_TREASURY_TOTAL, DAO_TREASURY_UNLOCK_HEIGHT,
+    FLOWERS_PER_ZION,
+};
 use crate::zis::{self, ZisClient, ZisUser};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1717,25 +1720,20 @@ async fn l1_admin_unlocks(rpc_url: &str) -> Result<Vec<String>, DaoError> {
     Ok(result.unlocked)
 }
 
-/// Address balance at a given height, returned in flowers.
+/// Voting weight of an address at a given height, in flowers.
+/// See [`crate::types::balance_at`] for why this reads UTXOs.
 async fn l1_balance_at_height(rpc_url: &str, address: &str, height: u64) -> Result<u64, DaoError> {
     #[derive(Deserialize)]
-    struct Bal {
-        #[serde(default)]
-        balance_zion: String,
-        #[serde(default)]
-        balance_flowers: u64,
+    struct UtxoResult {
+        utxos: Vec<SnapshotUtxo>,
     }
-    let b: Bal = l1_rpc(
+    let res: UtxoResult = l1_rpc(
         rpc_url,
-        "getBalanceAtHeight",
-        serde_json::json!({ "address": address, "height": height }),
+        "getUtxos",
+        serde_json::json!({ "address": address }),
     )
     .await?;
-    if let Ok(z) = b.balance_zion.parse::<u64>() {
-        return Ok(z.saturating_mul(FLOWERS_PER_ZION));
-    }
-    Ok(b.balance_flowers)
+    Ok(balance_at(&res.utxos, height))
 }
 
 /// Resolve a configured guardian by address or human name to the canonical

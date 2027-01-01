@@ -9,7 +9,8 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -77,4 +78,26 @@ console.log(`[dist] edice=${edition} artefakty: ${artifacts.join(', ') || '—'}
 if (artifacts.length === 0) {
   console.error('[dist] žádný artefakt — build selhal?');
   process.exit(1);
+}
+
+// macOS refuses a downloaded app whose signature does not match its content, so
+// check what users get: the app inside every zip and dmg.
+if (process.platform === 'darwin') {
+  for (const file of artifacts.filter((f) => /\.(zip|dmg)$/.test(f))) {
+    const dir = mkdtempSync(join(tmpdir(), 'zion-dist-'));
+    const dmg = file.endsWith('.dmg');
+    if (dmg) run('hdiutil', ['attach', '-quiet', '-nobrowse', '-readonly', '-mountpoint', dir, join(release, file)]);
+    else run('ditto', ['-x', '-k', join(release, file), dir]);
+    const app = readdirSync(dir).find((f) => f.endsWith('.app'));
+    const check = spawnSync('codesign', ['--verify', '--deep', '--strict', '--verbose=2', join(dir, app ?? 'missing.app')], {
+      stdio: 'inherit',
+    });
+    if (dmg) run('hdiutil', ['detach', '-quiet', dir]);
+    else rmSync(dir, { recursive: true, force: true });
+    if (check.status !== 0) {
+      console.error(`[dist] ${file}: the signature does not match, macOS would call the app damaged`);
+      process.exit(1);
+    }
+    console.log(`[dist] ${file}: signature OK`);
+  }
 }

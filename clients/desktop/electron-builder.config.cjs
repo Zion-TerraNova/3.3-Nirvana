@@ -33,6 +33,7 @@ module.exports = {
   // `release` je symlink na externí disk — `ZION_RELEASE_DIR` umožní build
   // do lokálního adresáře, když externí cíl není dostupný.
   directories: { output: process.env.ZION_RELEASE_DIR ?? 'release' },
+  afterPack: './scripts/adhoc-sign.cjs',
   files: ['dist/**/*', 'package.json'],
   extraResources: [
     { from: 'resources/', to: '.', filter: ['**/*'] },
@@ -79,6 +80,13 @@ module.exports = {
     icon: 'build/icon.png',
     category: 'Utility',
     maintainer: 'ZION TerraNova <support@zionterranova.com>',
+  },
+  deb: {
+    // The defaults of electron-builder plus what Electron itself links.
+    depends: [
+      'libgtk-3-0', 'libnotify4', 'libnss3', 'libxss1', 'libxtst6', 'xdg-utils',
+      'libatspi2.0-0', 'libuuid1', 'libsecret-1-0', 'libgbm1', 'libasound2t64 | libasound2',
+    ],
   },
   nsis: {
     oneClick: false,

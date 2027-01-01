@@ -397,7 +397,7 @@ impl MinerRuntime {
             if let Some(coin) = stream2_force_coin {
                 if !coin.is_gpu() {
                     warn!(stream = "stream2", coin = %coin, "forced coin is not a GPU coin");
-                } else if !coin.gpu_kernel_available(&config.gpu_backend) {
+                } else if !has_gpu_kernel(coin, &config.gpu_backend) {
                     warn!(stream = "stream2", coin = %coin, backend = %config.gpu_backend, "forced coin has no kernel for the selected GPU backend");
                 } else {
                     let profile = zion_cosmic_harmony::CoinProfile::for_coin(coin);
@@ -427,7 +427,7 @@ impl MinerRuntime {
             if let Some(coin) = stream4_force_coin {
                 if !coin.is_gpu() {
                     warn!(stream = "stream4", coin = %coin, "forced coin is not a GPU coin");
-                } else if !coin.gpu_kernel_available(&config.gpu_backend) {
+                } else if !has_gpu_kernel(coin, &config.gpu_backend) {
                     warn!(stream = "stream4", coin = %coin, backend = %config.gpu_backend, "forced coin has no kernel for the selected GPU backend");
                 } else {
                     let profile = zion_cosmic_harmony::CoinProfile::for_coin(coin);
@@ -2721,6 +2721,10 @@ impl MinerRuntime {
         client: &V3PoolClient,
         mut shares: tokio::sync::mpsc::Receiver<ZionShare>,
     ) -> Result<(), MinerError> {
+        // Shares pile up while the pool is slow to answer. Sent all at once
+        // they would run into its per-connection rate limit.
+        let mut pace = tokio::time::interval(ShareBudget::from_env().submit_interval());
+        pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         while let Some(share) = shares.recv().await {
             let (job, nonce) = (&share.job, share.nonce);
             // Only skip work that is genuinely past the protocol TTL. The pool
@@ -2755,6 +2759,7 @@ impl MinerRuntime {
                 continue;
             }
 
+            pace.tick().await;
             let result = client
                 .submit_zion_share(
                     job.job_id,
@@ -3731,6 +3736,11 @@ impl ShareBudget {
         }
     }
 
+    /// Slightly faster than shares are produced, so a queue drains.
+    fn submit_interval(&self) -> Duration {
+        Duration::from_secs_f64(0.95 / self.per_sec)
+    }
+
     fn take(&mut self, low_hash: bool) -> bool {
         let now = Instant::now();
         let refill = now.duration_since(self.updated).as_secs_f64() * self.per_sec;
@@ -4291,6 +4301,15 @@ fn format_hashrate(hps: f64) -> String {
     } else {
         format!("{:.0} H/s", hps)
     }
+}
+
+/// The profit router's kernel table leaves out Quantus, which has a miner of
+/// its own on every backend, and does not know `auto`.
+#[cfg(feature = "auxpow")]
+fn has_gpu_kernel(coin: zion_cosmic_harmony::ExternalCoin, backend: &str) -> bool {
+    backend == "auto"
+        || coin == zion_cosmic_harmony::ExternalCoin::Quantus
+        || coin.gpu_kernel_available(backend)
 }
 
 #[cfg(test)]
@@ -4944,6 +4963,18 @@ mod tests {
 #[cfg(test)]
 mod share_budget_tests {
     use super::*;
+
+    /// The pool allows 10 shares per second with a burst of 10.
+    #[test]
+    fn a_drained_queue_stays_under_the_pool_limit() {
+        let gap = ShareBudget::new(9.0).submit_interval().as_secs_f64();
+        let mut tokens: f64 = 10.0;
+        for _ in 0..1000 {
+            tokens = (tokens + gap * 10.0).min(10.0);
+            assert!(tokens >= 1.0);
+            tokens -= 1.0;
+        }
+    }
 
     #[test]
     fn budget_keeps_a_reserve_for_low_hashes() {

@@ -5,7 +5,8 @@
 
 Linux:   highest required GLIBC must be <= 2.35 (Ubuntu 22.04, Debian 12) and a
          needed libOpenCL.so.1 must be bundled next to the binary.
-Windows: no dependency on the separately installed Visual C++ runtime.
+Windows: no dependency on the separately installed Visual C++ runtime, and
+         OpenCL.dll only loaded on first use.
 macOS:   Mach-O binaries only link system libraries (checked by `otool`).
 """
 import re
@@ -77,7 +78,11 @@ def problems(path):
             found.append("needs libOpenCL.so.1, which is not bundled next to it")
         return found
     if data[:2] == b"MZ":
-        return [f"needs {name} (Visual C++ Redistributable)" for name in pe_imports(data) if VC_RUNTIME.match(name)]
+        # Delay-loaded libraries are in a separate table and do not show up here.
+        found = [f"needs {name} (Visual C++ Redistributable)" for name in pe_imports(data) if VC_RUNTIME.match(name)]
+        if any(name.lower() == "opencl.dll" for name in pe_imports(data)):
+            found.append("needs OpenCL.dll (graphics driver) just to start")
+        return found
     if data[:4] == b"\xcf\xfa\xed\xfe" and shutil.which("otool"):
         listing = subprocess.run(["otool", "-L", str(path)], capture_output=True, text=True, check=True).stdout
         libs = [line.split()[0] for line in listing.splitlines()[1:] if line.strip()]

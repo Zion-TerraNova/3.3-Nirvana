@@ -1,6 +1,6 @@
 {
   "name": "zion-nirvana-public",
-  "version": "3.3.10",
+  "version": "3.3.11",
   "private": true,
   "description": "ZION TerraNova 3.3 public source export (L1 V31, miner, pool, desktop client)",
   "workspaces": [

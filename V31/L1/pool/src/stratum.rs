@@ -1311,14 +1311,7 @@ impl StratumServer {
             // POL-007 fix: evict old jobs when the map grows too large.
             // Keep only the most recent 256 entries to bound memory.
             if jobs.len() > 256 {
-                let keys_to_remove: Vec<String> = jobs
-                    .keys()
-                    .take(jobs.len().saturating_sub(200))
-                    .cloned()
-                    .collect();
-                for k in keys_to_remove {
-                    jobs.remove(&k);
-                }
+                evict_oldest_jobs(&mut jobs, 200);
             }
             jobs.insert(
                 job_id.to_string(),
@@ -5069,6 +5062,22 @@ fn error_response(id: Option<Value>, code: i32, message: &str) -> String {
     .to_string()
 }
 
+/// Keep the `keep` most recent jobs. Ids are `zion_<counter>`; anything else
+/// goes first.
+fn evict_oldest_jobs(jobs: &mut HashMap<String, JobEntry>, keep: usize) {
+    let counter = |id: &str| {
+        id.rsplit('_')
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mut ids: Vec<String> = jobs.keys().cloned().collect();
+    ids.sort_by_key(|id| std::cmp::Reverse(counter(id)));
+    for id in ids.iter().skip(keep) {
+        jobs.remove(id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5724,6 +5733,24 @@ mod tests {
             &mut ctx,
         );
         assert!(resp.contains("true"), "resp={resp}");
+    }
+
+    /// Random eviction used to drop the job miners were working on.
+    #[test]
+    fn eviction_keeps_the_newest_jobs() {
+        let server = make_server();
+        let header = hex::encode([0u8; 80]);
+        for id in 1..=1200 {
+            server.job_notification(&format!("zion_{id}"), &header, "", "", 0, "");
+            let jobs = server.jobs.lock().unwrap();
+            assert!(jobs.len() <= 257);
+            for recent in (id - 199).max(1)..=id {
+                assert!(
+                    jobs.contains_key(&format!("zion_{recent}")),
+                    "job {recent} is missing after {id}"
+                );
+            }
+        }
     }
 
     #[test]
