@@ -1521,6 +1521,17 @@ impl BtcSwapFlow {
 
     /// Broadcast the operator's BTC HTLC lock.
     async fn exec_lock_btc(&self, rec: &BtcSwapRecord) -> WarpResult<BtcHtlcLock> {
+        // A DEX order on this hashlock already counter-locked against the
+        // user's ZION lock; locking BTC too would pay twice for it.
+        if self
+            .swaps
+            .find_record(&rec.swap_id)
+            .await
+            .map_err(mc_err)?
+            .is_some_and(|r| r.order_id.is_some())
+        {
+            return Err(err("hashlock is used by a DEX swap — BTC not locked"));
+        }
         // Ensure watch-only backends track the HTLC address before we fund it.
         self.btc.prepare_htlc_watch(&rec.btc_htlc).await?;
         let (txid, vout, value) = self
@@ -2238,6 +2249,54 @@ mod tests {
         let mut snap = rec.to_snapshot();
         snap.witness_script_hex = "deadbeef".into();
         assert!(BtcSwapRecord::from_snapshot(&snap).is_err());
+    }
+
+    /// One ZION lock must not be counter-locked by both the DEX and this flow.
+    #[tokio::test]
+    async fn btc_is_not_locked_on_a_hashlock_the_dex_uses() {
+        use crate::swap::htlc::{OrderLock, SourceLockDetails};
+        let s = signer();
+        let c = cfg();
+        let swaps = Arc::new(HtlcSwap::new_offline());
+        let flow = BtcSwapFlow::new(
+            Arc::new(BitcoinAdapter::new()),
+            Arc::new(s.clone()),
+            swaps.clone(),
+            c.clone(),
+        );
+        let rec = btc_to_zion_rec(&s, &c);
+
+        let end = TransferEndpoint {
+            address: Address::new(ChainId::ZionL1, vec![1], "zion1x").unwrap(),
+            asset: Asset::native(ChainId::ZionL1, "ZION", 6, "ZION"),
+            amount: Amount::new(1),
+        };
+        let mut t = Transfer::new("htlc-lock-x", TransferDirection::Htlc, end.clone(), end);
+        t.hashlock = Some(Hash::new(rec.btc_htlc.hashlock));
+        t.timelock = Some(4_000_000_000);
+        t.source_pubkey = Some([1; 32]);
+        t.target_pubkey = Some([2; 32]);
+        swaps
+            .lock_for_order(
+                &mut t,
+                OrderLock {
+                    order_id: "dex-order".into(),
+                    source: SourceLockDetails {
+                        chain: ChainId::Base,
+                        address: "user".into(),
+                        lock_tx_id: "tx".into(),
+                        amount: 1,
+                        expires_at: 4_000_000_000,
+                        refund_pubkey: None,
+                        claimant_pubkey: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let refused = flow.exec_lock_btc(&rec).await.unwrap_err();
+        assert!(refused.to_string().contains("DEX swap"), "{refused}");
     }
 
     #[tokio::test]

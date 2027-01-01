@@ -22,7 +22,7 @@ export interface LicenceState {
 export function updateFeedUrl(edition: EditionConfig): string {
   // Public: GitHub Releases feed. VIP: update-server (licence) → GitHub fallback.
   return edition.updateChannel === 'github'
-    ? 'https://github.com/Zion-TerraNova/v3-Mainnet/releases/latest'
+    ? 'https://github.com/Zion-TerraNova/3.3-Nirvana/releases/latest'
     : 'https://updates.zionterranova.com/api/releases';
 }
 

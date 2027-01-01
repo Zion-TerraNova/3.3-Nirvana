@@ -47,7 +47,7 @@ module.exports = {
     name: isPublic ? 'zion-boost-miner' : 'zion-desktop',
   },
   publish: isPublic
-    ? { provider: 'github', owner: 'Zion-TerraNova', repo: 'v3-Mainnet' }
+    ? { provider: 'github', owner: 'Zion-TerraNova', repo: '3.3-Nirvana' }
     // electron-updater si vyžádá `<url>/latest-mac.yml`; server servíruje
     // manifesty pod /api/releases/ — proto URL míří tam, ne na root.
     : { provider: 'generic', url: 'https://updates.zionterranova.com/api/releases' },

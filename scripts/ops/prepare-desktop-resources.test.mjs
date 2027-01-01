@@ -5,6 +5,7 @@ import {
   BINARY_SPECS,
   minerFeaturesForTarget,
   resolveBuildId,
+  runtimeLibraries,
   targetInfo,
   targetsCompatible,
   versionHasBuildId,
@@ -61,6 +62,12 @@ test('VIP omits public_build and target metadata uses host executable naming', (
   assert.throws(() => targetInfo('aarch64-pc-windows-msvc'), /x86_64/);
 });
 
+test('Linux packages ship the OpenCL loader', () => {
+  assert.deepEqual(runtimeLibraries('linux'), ['libOpenCL.so.1']);
+  assert.deepEqual(runtimeLibraries('windows'), []);
+  assert.deepEqual(runtimeLibraries('macos'), []);
+});
+
 test('cross-build je povolený jen mezi macOS architekturami (Apple clang)', () => {
   assert.equal(targetsCompatible('aarch64-apple-darwin', 'aarch64-apple-darwin'), true);
   assert.equal(targetsCompatible('aarch64-apple-darwin', 'x86_64-apple-darwin'), true);
@@ -84,6 +91,13 @@ test('build id comes from explicit input or CI environment without git', () => {
   });
   assert.throws(() => resolveBuildId(undefined, {}), /missing/);
   assert.throws(() => resolveBuildId('not-a-commit', {}), /invalid source build id/);
+});
+
+test('build id accepts SHA-1 and SHA-256 commits', () => {
+  for (const length of [7, 40, 64]) {
+    assert.equal(resolveBuildId('', { GITHUB_SHA: 'a'.repeat(length) }).buildId, 'a'.repeat(length));
+  }
+  assert.throws(() => resolveBuildId('', { GITHUB_SHA: 'a'.repeat(65) }));
 });
 
 test('version provenance check requires an exact build-id token', () => {

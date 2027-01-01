@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   compareVersions,
   decideUpdate,
+  updaterChannel,
   feedHeaders,
   feedUrl,
   graceEndsAt,
@@ -107,4 +108,13 @@ test('feed: VIP licence-gated, Public GitHub; hlavičky s licenci jen pro VIP', 
   assert.ok(feedUrl(EDITIONS.vip, 'beta').includes('channel=beta'));
   assert.equal(feedHeaders(EDITIONS.vip, validLicence)['X-License-Key'], 'LIC-1');
   assert.equal(feedHeaders(EDITIONS.public, validLicence)['X-License-Key'], undefined);
+});
+
+test('kanál updateru odpovídá souborům, které feed opravdu nese', () => {
+  // GitHub release: latest.yml / latest-mac.yml / latest-linux.yml
+  assert.equal(updaterChannel(EDITIONS.public, 'stable'), 'latest');
+  assert.equal(updaterChannel(EDITIONS.public, 'beta'), 'beta');
+  // update-server: stable*.yml / beta*.yml
+  assert.equal(updaterChannel(EDITIONS.vip, 'stable'), 'stable');
+  assert.equal(updaterChannel(EDITIONS.vip, 'beta'), 'beta');
 });

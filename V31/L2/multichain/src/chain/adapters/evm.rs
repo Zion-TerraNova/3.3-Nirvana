@@ -23,7 +23,9 @@ use std::str::FromStr;
 
 use zion_l1_types::{Address, Amount, Asset, ChainFamily, ChainId, Hash};
 
-use crate::chain::adapter::{ChainAdapter, DepositEvent};
+use crate::chain::adapter::{
+    ChainAdapter, DepositEvent, HtlcOperator, SourceLockExpectation, VerifiedSourceLock,
+};
 use crate::contracts::ZionContracts;
 use crate::error::{MultichainError, MultichainResult};
 use crate::types::{Transfer, TransferDirection};
@@ -110,6 +112,7 @@ const ERC20_APPROVE_SIG: &str = "approve(address,uint256)";
 const HTLC_LOCK_SIG: &str = "lock(bytes32,bytes32,uint256,address,uint256,address,string,string)";
 const HTLC_CLAIM_SIG: &str = "claim(bytes32,bytes32)";
 const HTLC_REFUND_SIG: &str = "refund(bytes32)";
+const HTLC_GET_LOCK_SIG: &str = "getLock(bytes32)";
 
 // Uniswap V3 function signatures
 const V3_QUOTE_EXACT_INPUT_SINGLE_SIG: &str =
@@ -118,6 +121,48 @@ const V3_EXACT_INPUT_SINGLE_SIG: &str =
     "exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))";
 const V3_QUOTE_EXACT_INPUT_SINGLE_LEGACY_SIG: &str =
     "quoteExactInputSingle(address,address,uint256,uint24,uint160)";
+
+/// `ZIONAtomicSwap.HTLCLock`, without the two informational strings.
+struct OnChainLock {
+    initiator: EthAddress,
+    recipient: EthAddress,
+    token: EthAddress,
+    amount: U256,
+    hashlock: B256,
+    timelock: U256,
+    claimed: bool,
+    refunded: bool,
+}
+
+/// Decode the `getLock(bytes32)` return value (one dynamic struct).
+fn decode_htlc_lock(data: &[u8]) -> Option<OnChainLock> {
+    let fields = DynSolType::Tuple(vec![
+        ParamType::Address,
+        ParamType::Address,
+        ParamType::Address,
+        ParamType::Uint(256),
+        ParamType::FixedBytes(32),
+        ParamType::Uint(256),
+        ParamType::Bool,
+        ParamType::Bool,
+        ParamType::String,
+        ParamType::String,
+    ]);
+    let decoded = DynSolType::Tuple(vec![fields])
+        .abi_decode_params(data)
+        .ok()?;
+    let lock = decoded.as_tuple()?.first()?.as_tuple()?;
+    Some(OnChainLock {
+        initiator: lock.first()?.as_address()?,
+        recipient: lock.get(1)?.as_address()?,
+        token: lock.get(2)?.as_address()?,
+        amount: token_uint_at(lock, 3)?,
+        hashlock: B256::from_slice(lock.get(4)?.as_fixed_bytes()?.0),
+        timelock: token_uint_at(lock, 5)?,
+        claimed: lock.get(6)?.as_bool()?,
+        refunded: lock.get(7)?.as_bool()?,
+    })
+}
 
 /// EVM adapter configured for a specific RPC, optional signer and contracts.
 pub struct EvmAdapter {
@@ -228,6 +273,56 @@ impl EvmAdapter {
 
     fn atomic_swap_address(&self) -> Option<EthAddress> {
         self.contracts.as_ref()?.atomic_swap.parse().ok()
+    }
+
+    /// Check one view of the lock at `block` against what the swap requires.
+    async fn check_htlc_lock(
+        &self,
+        swap: EthAddress,
+        operator: EthAddress,
+        token: EthAddress,
+        min_amount: U256,
+        expected: &SourceLockExpectation,
+        block: BlockId,
+    ) -> MultichainResult<OnChainLock> {
+        let refuse =
+            |why: &str| MultichainError::Validation(format!("source lock not verified: {why}"));
+        // The operator claims with id = hashlock, so that is the only id read.
+        let mut call = Self::function_selector(HTLC_GET_LOCK_SIG).to_vec();
+        call.extend_from_slice(&encode(&[fx32(expected.hashlock.0)]));
+        let bytes = self
+            .provider
+            .call(call_request(swap, call))
+            .block(block)
+            .await
+            .map_err(|e| MultichainError::Internal(format!("getLock call failed: {e}")))?;
+        let lock = decode_htlc_lock(&bytes)
+            .ok_or_else(|| MultichainError::Internal("cannot decode getLock".to_string()))?;
+
+        if lock.timelock.is_zero() {
+            return Err(refuse(
+                "no lock with id = hashlock (or not enough confirmations)",
+            ));
+        }
+        if lock.claimed || lock.refunded {
+            return Err(refuse("lock is already settled"));
+        }
+        if lock.recipient != operator {
+            return Err(refuse("recipient is not the operator"));
+        }
+        if lock.token != token {
+            return Err(refuse("wrong token"));
+        }
+        if lock.amount < min_amount {
+            return Err(refuse("locked amount is too low"));
+        }
+        if lock.hashlock != B256::from(expected.hashlock.0) {
+            return Err(refuse("hashlock mismatch"));
+        }
+        if lock.timelock < U256::from(expected.min_expires_at) {
+            return Err(refuse("timelock expires too early"));
+        }
+        Ok(lock)
     }
 
     fn topic0(signature: &str) -> H256 {
@@ -775,6 +870,117 @@ impl ChainAdapter for EvmAdapter {
         }
 
         Ok(events)
+    }
+
+    fn supports_htlc(&self) -> bool {
+        self.wallet.is_some()
+            && self.bridge_address().is_some()
+            && self.atomic_swap_address().is_some()
+    }
+
+    /// `ZIONAtomicSwap` locks here are native ETH or wZION only.
+    fn supports_htlc_asset(&self, asset: &Asset) -> bool {
+        self.supports_htlc()
+            && asset.id.chain == self.chain
+            && match (asset.id.ticker.as_str(), asset.id.contract.as_deref()) {
+                ("ETH", None) => true,
+                ("wZION", None) => self.wzion_address().is_some(),
+                ("wZION", Some(c)) => EthAddress::from_str(c).ok() == self.wzion_address(),
+                _ => false,
+            }
+    }
+
+    fn htlc_operator(&self) -> MultichainResult<HtlcOperator> {
+        let wallet = self
+            .wallet
+            .as_ref()
+            .ok_or_else(|| MultichainError::Unsupported("EVM wallet not configured".to_string()))?;
+        let swap = self.atomic_swap_address().ok_or_else(|| {
+            MultichainError::Config("atomic swap contract not configured".to_string())
+        })?;
+        let address = wallet.address();
+        Ok(HtlcOperator {
+            address: Address::new(
+                self.chain,
+                address.as_slice().to_vec(),
+                address.to_checksum(None),
+            )?,
+            pubkey: None,
+            contract: Some(swap.to_checksum(None)),
+        })
+    }
+
+    async fn verify_source_lock(
+        &self,
+        expected: &SourceLockExpectation,
+    ) -> MultichainResult<VerifiedSourceLock> {
+        let refuse =
+            |why: &str| MultichainError::Validation(format!("source lock not verified: {why}"));
+        let operator = self
+            .wallet
+            .as_ref()
+            .ok_or_else(|| refuse("EVM wallet not configured"))?
+            .address();
+        let swap = self
+            .atomic_swap_address()
+            .ok_or_else(|| refuse("atomic swap contract not configured"))?;
+        if expected.asset.id.chain != self.chain {
+            return Err(refuse("asset is on another chain"));
+        }
+        let token = match expected.asset.id.ticker.as_str() {
+            "ETH" if expected.asset.id.contract.is_none() => EthAddress::ZERO,
+            "wZION" => {
+                let wzion = self
+                    .wzion_address()
+                    .ok_or_else(|| refuse("wZION contract not configured"))?;
+                if let Some(contract) = expected.asset.id.contract.as_deref() {
+                    if EthAddress::from_str(contract).ok() != Some(wzion) {
+                        return Err(refuse("unknown wZION contract"));
+                    }
+                }
+                wzion
+            }
+            _ => return Err(refuse("token not supported by HTLC")),
+        };
+        // Same scaling as `htlc_lock`.
+        let min_amount = U256::from(Self::scale_to_18_decimals(
+            expected.min_amount.0,
+            expected.asset.decimals,
+        ));
+
+        // The lock must hold both `confirmations` blocks deep (it existed) and
+        // now (nobody has settled it since).
+        let tip = self.current_height().await?;
+        let depth = expected.min_confirmations.max(1) - 1;
+        let old = tip
+            .checked_sub(depth)
+            .ok_or_else(|| refuse("chain is shorter than the confirmation depth"))?;
+        self.check_htlc_lock(
+            swap,
+            operator,
+            token,
+            min_amount,
+            expected,
+            BlockId::number(old),
+        )
+        .await?;
+        let lock = self
+            .check_htlc_lock(
+                swap,
+                operator,
+                token,
+                min_amount,
+                expected,
+                BlockId::latest(),
+            )
+            .await?;
+
+        Ok(VerifiedSourceLock {
+            lock_tx_id: hex::encode(expected.hashlock.0),
+            amount: Amount::new(u128::try_from(lock.amount).unwrap_or(u128::MAX)),
+            expires_at: u64::try_from(lock.timelock).unwrap_or(u64::MAX),
+            sender: lock.initiator.to_checksum(None),
+        })
     }
 
     async fn execute_outbound(&self, transfer: &Transfer) -> MultichainResult<Hash> {

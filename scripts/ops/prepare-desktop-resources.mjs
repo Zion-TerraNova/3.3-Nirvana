@@ -153,9 +153,10 @@ export function resolveBuildId(explicit, env = process.env) {
   if (!raw) {
     fail('source build id is missing: set --build-id, ZION_GIT_SHA or GITHUB_SHA');
   }
-  const match = raw.match(/^([0-9a-f]{7,40})(-dirty)?$/i);
+  // The public repo uses SHA-256 object names, 64 characters long.
+  const match = raw.match(/^([0-9a-f]{7,64})(-dirty)?$/i);
   if (!match) {
-    fail(`invalid source build id "${raw}": expected 7-40 hex characters, optionally followed by -dirty`);
+    fail(`invalid source build id "${raw}": expected 7-64 hex characters, optionally followed by -dirty`);
   }
   const commit = match[1].toLowerCase();
   const dirty = Boolean(match[2]);
@@ -317,6 +318,10 @@ function runCargoBuilds(plan, options) {
     // Native hashers must not depend on a separately installed OpenMP runtime.
     ZION_ENABLE_OPENMP: '0',
   };
+  if (plan.info.platform === 'windows') {
+    // Static C runtime: a clean Windows has no Visual C++ Redistributable.
+    env.RUSTFLAGS = `${process.env.RUSTFLAGS ?? ''} -C target-feature=+crt-static`.trim();
+  }
   for (const command of plan.commands) {
     console.log(`[desktop-resources] cargo ${command.join(' ')}`);
     execFileSync('cargo', command, { cwd: V31_ROOT, stdio: 'inherit', env });
@@ -374,6 +379,26 @@ function stageAndVerify(plan, stageDir) {
     );
   }
   return results;
+}
+
+/**
+ * zion-miner links the OpenCL loader, which many Linux desktops lack. Ship it
+ * next to the binary (rpath $ORIGIN). GPU drivers are still found by the loader
+ * through /etc/OpenCL/vendors.
+ */
+export function runtimeLibraries(platform) {
+  return platform === 'linux' ? ['libOpenCL.so.1'] : [];
+}
+
+function stageRuntimeLibraries(plan, stageDir) {
+  return runtimeLibraries(plan.info.platform).map((fileName) => {
+    const dirs = [`/usr/lib/${plan.info.arch}-linux-gnu`, '/usr/lib64', '/usr/lib'];
+    const source = dirs.map((dir) => join(dir, fileName)).find((file) => existsSync(file));
+    if (!source) fail(`missing ${fileName}: install ocl-icd-libopencl1 (or ocl-icd-opencl-dev)`);
+    const staged = join(stageDir, fileName);
+    copyFileSync(source, staged);
+    return { fileName, staged, sha256: sha256(staged) };
+  });
 }
 
 function buildInfoText(plan, options, results, rustcVersion, cargoVersion, builtAt) {
@@ -447,7 +472,7 @@ function atomicCopy(source, destination, executable = true) {
   }
 }
 
-function installResources(plan, stageDir, results, resourcesDir = RESOURCES_DIR) {
+function installResources(plan, stageDir, results, libraries, resourcesDir = RESOURCES_DIR) {
   mkdirSync(resourcesDir, { recursive: true });
   const expectedFiles = new Set(results.map((result) => result.fileName));
 
@@ -469,6 +494,9 @@ function installResources(plan, stageDir, results, resourcesDir = RESOURCES_DIR)
     const installed = join(resourcesDir, result.fileName);
     if (sha256(installed) !== result.sha256) fail(`checksum changed while installing ${result.fileName}`);
     verifyVersion(installed, result, plan.source.buildId);
+  }
+  for (const library of libraries) {
+    atomicCopy(library.staged, join(resourcesDir, library.fileName), false);
   }
   for (const fileName of ['BUILD-INFO.txt', 'SHA256SUMS']) {
     atomicCopy(join(stageDir, fileName), join(resourcesDir, fileName), false);
@@ -542,6 +570,7 @@ export function main(args = process.argv.slice(2)) {
   const rustcVersion = capture('rustc', ['--version'], { cwd: V31_ROOT }).trim();
   const stageDir = mkdtempSync(join(tmpdir(), 'zion-desktop-resources-'));
   try {
+    const libraries = stageRuntimeLibraries(plan, stageDir);
     const results = stageAndVerify(plan, stageDir);
     const builtAt = new Date().toISOString();
     writeFileSync(
@@ -550,9 +579,9 @@ export function main(args = process.argv.slice(2)) {
     );
     writeFileSync(
       join(stageDir, 'SHA256SUMS'),
-      `${results.map((result) => `${result.sha256}  ${result.fileName}`).join('\n')}\n`,
+      `${[...results, ...libraries].map((result) => `${result.sha256}  ${result.fileName}`).join('\n')}\n`,
     );
-    installResources(plan, stageDir, results, options.outDir ?? RESOURCES_DIR);
+    installResources(plan, stageDir, results, libraries, options.outDir ?? RESOURCES_DIR);
   } finally {
     rmSync(stageDir, { recursive: true, force: true });
   }

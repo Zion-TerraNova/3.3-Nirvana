@@ -583,6 +583,35 @@ fn load_config(path: Option<PathBuf>) -> anyhow::Result<MultichainConfig> {
 
 /// Load the Ed25519 signing key + sender address from `--secret-key-hex`
 /// or a wallet JSON file (`{"secret_key","address"}`).
+/// Recipient guard shared by real send and dry-run (mainnet: legacy `zion1…` with
+/// checksum or hybrid QZION `zpq1m65…`; scheme 87 stays fail-closed on mainnet).
+fn is_valid_recipient_address(address: &str) -> bool {
+    zion_core::crypto::is_valid_address(address)
+        || (address.starts_with("zpq1m65")
+            && zion_core::pqc::is_valid_address(address, zion_core::pqc::Network::Mainnet))
+}
+
+/// Write wallet JSON atomically-ish with owner-only permissions (0600), also on overwrite.
+fn write_wallet_file_secure(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 fn load_wallet_signing_key(
     wallet: Option<PathBuf>,
     secret_key_hex: Option<String>,
@@ -736,8 +765,13 @@ async fn main() -> anyhow::Result<()> {
 
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+                    }
                 }
-                std::fs::write(&path, serde_json::to_string_pretty(&wallet_json)?)?;
+                write_wallet_file_secure(&path, &serde_json::to_string_pretty(&wallet_json)?)?;
                 println!("Wallet created: {}", path.display());
                 println!("Address: {}", address);
                 println!("\nWARNING: Keep this file safe. Anyone with the secret key can spend your ZION.");
@@ -777,8 +811,20 @@ async fn main() -> anyhow::Result<()> {
                 let (signing_key, sender_address) =
                     load_wallet_signing_key(wallet, secret_key_hex)?;
 
+                if !amount.is_finite() || amount <= 0.0 {
+                    bail!("amount must be a positive finite number");
+                }
+                if !is_valid_recipient_address(&to) {
+                    bail!(
+                        "invalid recipient address '{}': expected zion1… (44 chars, valid checksum) or mainnet zpq1m65…",
+                        to
+                    );
+                }
                 // Convert ZION to flowers (6 decimals)
                 let amount_flowers = (amount * 1_000_000.0) as u64;
+                if amount_flowers == 0 {
+                    bail!("amount is below the smallest unit (0.000001 ZION)");
+                }
                 let auto_fee = fee.trim().eq_ignore_ascii_case("auto");
                 let mut fee_flowers = if auto_fee {
                     0
@@ -795,14 +841,9 @@ async fn main() -> anyhow::Result<()> {
                     println!("Memo: {}", m);
                 }
 
-                // Explicit fee + dry-run can short-circuit offline; --fee
-                // auto needs the live UTXO set to price the transaction.
-                if dry_run && !auto_fee {
-                    println!("\n[Dry-run] Would build and sign transaction, but not broadcast.");
-                    println!("Amount: {} flowers", amount_flowers);
-                    println!("Fee:    {} flowers", fee_flowers);
-                    return Ok(());
-                }
+                // Dry-run now performs the same UTXO fetch and signing as a real send,
+                // and only skips broadcasting — so it proves balance, UTXO selection,
+                // recipient script encoding and fee sufficiency honestly.
 
                 // Fetch UTXOs from L1 RPC
                 let mut utxos = crate::rpc::node_rpc::fetch_utxos(&rpc, &sender_address).await?;
@@ -834,13 +875,6 @@ async fn main() -> anyhow::Result<()> {
                     );
                 }
 
-                if dry_run {
-                    println!("\n[Dry-run] Would build and sign transaction, but not broadcast.");
-                    println!("Amount: {} flowers", amount_flowers);
-                    println!("Fee:    {} flowers", fee_flowers);
-                    return Ok(());
-                }
-
                 // Build and sign V31 native UTXO transaction. `--memo` is stored
                 // as raw UTF-8 bytes in the transaction and is part of the
                 // signed payload (Transaction::signing_hash includes memo).
@@ -866,6 +900,11 @@ async fn main() -> anyhow::Result<()> {
                     .map_err(|e| anyhow!("failed to serialize transaction: {e}"))?;
                 let tx_id = hex::encode(result.transaction.hash().0);
                 println!("  TX hash: {}", tx_id);
+
+                if dry_run {
+                    println!("\n[Dry-run] Transaction built and signed; NOT broadcast.");
+                    return Ok(());
+                }
 
                 // Submit to L1 RPC
                 match crate::rpc::node_rpc::submit_utxo_tx_json(&rpc, &tx_json).await {
@@ -1424,3 +1463,45 @@ fn handle_service_command(svc: ServiceArgs) -> anyhow::Result<()> {
 #[used]
 #[allow(dead_code)]
 static ZION_BUILD_ID_MARKER: &str = concat!("zion-build-id:", env!("ZION_BUILD_ID"));
+
+#[cfg(test)]
+mod wallet_guard_tests {
+    use super::*;
+
+    #[test]
+    fn recipient_validation_accepts_legacy_and_mainnet_65_only() {
+        // Canonical public pool wallet address (public, not a secret).
+        let pool65 = "zpq1m65l3ap20xn2kdj4he4ud9xfgen5gyjqsw4u9w0jfrssk2cdw7rzgp026njth0";
+        assert!(is_valid_recipient_address(pool65));
+        assert!(!is_valid_recipient_address("zion1invalid000"));
+        assert!(!is_valid_recipient_address("zpq1m87invalid000"));
+        assert!(!is_valid_recipient_address("0x1234"));
+        // Tamper last char of canonical address -> checksum mismatch -> reject.
+        let mut tampered = pool65.to_string();
+        tampered.pop();
+        tampered.push(if pool65.ends_with('a') { 'b' } else { 'a' });
+        assert!(!is_valid_recipient_address(&tampered));
+        let (_sk, pk) = zion_core::crypto::generate_keypair();
+        let legacy = zion_core::crypto::derive_address(&pk.to_bytes());
+        assert!(is_valid_recipient_address(&legacy));
+        assert!(!is_valid_recipient_address(&format!("{}0", &legacy[..43])));
+    }
+
+    #[test]
+    fn wallet_file_written_with_0600_even_when_overwriting_0644() {
+        let dir = std::env::temp_dir().join(format!("zion-cli-perm-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("wallet.json");
+        std::fs::write(&file, "old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_wallet_file_secure(&file, "{\"address\":\"test\"}").unwrap();
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(std::fs::read_to_string(&file).unwrap().contains("test"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

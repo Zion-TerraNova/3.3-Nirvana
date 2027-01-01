@@ -22,6 +22,7 @@ use zion_core::{MiningHeader, MiningJob, MiningSolution, V3DifficultyTarget as D
 #[cfg(feature = "gpu-opencl")]
 use crate::gpu_guard::{GpuAlgorithm, GpuDeviceFamily, GpuGuard, GpuTuning};
 
+pub mod card_pool;
 #[cfg(feature = "gpu-cuda")]
 pub mod cuda_external;
 #[cfg(feature = "gpu-cuda")]
@@ -64,15 +65,22 @@ pub enum QpowGpuMiner {
     OpenCl(qpow_opencl::QpowOpenclMiner),
     #[cfg(all(feature = "gpu-metal", target_os = "macos"))]
     Metal(qpow_metal::QpowMetalMiner),
-    /// One miner instance per GPU — the low-64 nonce space of each batch is
-    /// partitioned across devices (weighted by measured per-GPU hashrate)
-    /// and scanned in parallel (one thread per sub-miner per batch).
-    Multi {
-        miners: Vec<QpowGpuMiner>,
-        names: Vec<String>,
-        /// Per-device hashrate EMA (H/s) — feeds the weighted nonce split.
-        hashrates: Vec<f64>,
-    },
+    /// One miner per GPU, each scanning its own slice of the low-64 nonce space.
+    Multi(card_pool::CardPool<QpowGpuMiner, QpowWork, (Option<QpowGpuResult>, u64)>),
+}
+
+/// What a QPoW batch works on; a change makes running batches obsolete.
+#[cfg(any(
+    feature = "gpu-cuda",
+    feature = "gpu-opencl",
+    all(feature = "gpu-metal", target_os = "macos")
+))]
+#[derive(Clone, PartialEq)]
+pub struct QpowWork {
+    header: [u8; crate::auxpow::qpow::QPOW_HEADER_LEN],
+    /// Wire nonce with the scanned low 64 bits cleared (pool extranonce).
+    nonce_be: [u8; crate::auxpow::qpow::QPOW_NONCE_LEN],
+    target: [u8; crate::auxpow::qpow::QPOW_TARGET_LEN],
 }
 
 #[cfg(any(
@@ -89,152 +97,93 @@ impl QpowGpuMiner {
             Self::OpenCl(m) => m.device_name(),
             #[cfg(all(feature = "gpu-metal", target_os = "macos"))]
             Self::Metal(m) => m.device_name(),
-            Self::Multi { names, .. } => names.join(" + "),
+            Self::Multi(pool) => pool.names(),
         }
     }
 
     /// Per-device hashrate estimates (H/s) — `Some` only for multi-GPU.
     pub fn per_gpu_hashrates(&self) -> Option<Vec<(String, f64)>> {
         match self {
-            Self::Multi {
-                names, hashrates, ..
-            } => Some(
-                names
-                    .iter()
-                    .cloned()
-                    .zip(hashrates.iter().copied())
-                    .collect(),
-            ),
+            Self::Multi(pool) => Some(pool.hashrates()),
             _ => None,
+        }
+    }
+
+    /// Nonces to hand to [`Self::mine_batch`] so that every card gets its usual
+    /// amount: fast cards take several batches at once.
+    pub fn nonces_per_call(&self, batch: u64) -> u64 {
+        match self {
+            Self::Multi(pool) => batch * Self::MAX_BATCHES * pool.len() as u64,
+            single => batch * single.batches_per_call(),
+        }
+    }
+
+    /// Room reserved for each card of a multi-GPU miner.
+    const MAX_BATCHES: u64 = 4;
+
+    fn batches_per_call(&self) -> u64 {
+        match self {
+            #[cfg(feature = "gpu-opencl")]
+            Self::OpenCl(m) => m.batches_per_call().min(Self::MAX_BATCHES),
+            _ => 1,
         }
     }
 
     /// Build a multi-device miner from per-GPU sub-miners.
     pub fn multi(miners: Vec<QpowGpuMiner>) -> Self {
-        let n = miners.len();
-        let names = miners.iter().map(|m| m.device_name()).collect();
-        Self::Multi {
-            miners,
-            names,
-            hashrates: vec![0.0; n],
-        }
+        Self::Multi(card_pool::CardPool::new(
+            miners.into_iter().map(|m| (m.device_name(), m)).collect(),
+        ))
     }
 
+    /// Scans nonces from `nonce_be` and returns the hit, if any, together with
+    /// the number of nonces tested. A single card scans all `total` nonces;
+    /// with more cards this returns as soon as one of them finishes its slice.
     pub fn mine_batch(
         &mut self,
         header: &[u8; crate::auxpow::qpow::QPOW_HEADER_LEN],
         nonce_be: &[u8; crate::auxpow::qpow::QPOW_NONCE_LEN],
         target: &[u8; crate::auxpow::qpow::QPOW_TARGET_LEN],
         total: u64,
-    ) -> anyhow::Result<Option<QpowGpuResult>> {
-        match self {
+    ) -> anyhow::Result<(Option<QpowGpuResult>, u64)> {
+        let hit = match self {
             #[cfg(feature = "gpu-cuda")]
-            Self::Cuda(m) => m.mine_batch(header, nonce_be, target, total),
+            Self::Cuda(m) => m.mine_batch(header, nonce_be, target, total)?,
             #[cfg(feature = "gpu-opencl")]
-            Self::OpenCl(m) => m.mine_batch(header, nonce_be, target, total),
+            Self::OpenCl(m) => m.mine_batch(header, nonce_be, target, total)?,
             #[cfg(all(feature = "gpu-metal", target_os = "macos"))]
-            Self::Metal(m) => m.mine_batch(header, nonce_be, target, total),
-            Self::Multi {
-                miners, hashrates, ..
-            } => {
-                let n = miners.len();
-                if n == 0 {
-                    return Ok(None);
-                }
-                if n == 1 {
-                    return miners[0].mine_batch(header, nonce_be, target, total);
-                }
-                // Weighted partition of the low-64 nonce space: sub i covers
-                // [base + offset_i, base + offset_i + size_i) where size_i is
-                // proportional to its measured hashrate — both GPUs finish at
-                // the same time (max utilization, no idle waiting).
-                let low64_base =
-                    u64::from_be_bytes(nonce_be[56..64].try_into().expect("nonce len"));
-                let hr_sum: f64 = hashrates.iter().sum();
-                let mut ranges = Vec::with_capacity(n);
-                let mut allocated: u64 = 0;
-                for i in 0..n {
-                    let size = if hr_sum > 0.0 {
-                        if i == n - 1 {
-                            total.saturating_sub(allocated)
-                        } else {
-                            (total as f64 * (hashrates[i] / hr_sum)) as u64
-                        }
-                    } else if i == n - 1 {
-                        total.saturating_sub(allocated)
-                    } else {
-                        total / n as u64
-                    };
-                    let size = size.min(total.saturating_sub(allocated));
-                    ranges.push((low64_base.wrapping_add(allocated), size));
-                    allocated = allocated.saturating_add(size);
-                }
-                let mut results: Vec<Option<(anyhow::Result<Option<QpowGpuResult>>, u64)>> =
-                    (0..n).map(|_| None).collect();
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(n);
-                    for (i, (m, (start, count))) in miners.iter_mut().zip(ranges.iter()).enumerate()
-                    {
-                        if *count == 0 {
-                            continue;
-                        }
-                        let mut nonce_i = *nonce_be;
-                        nonce_i[56..64].copy_from_slice(&start.to_be_bytes());
-                        let count = *count;
-                        handles.push((
-                            i,
-                            s.spawn(move || {
-                                let t0 = std::time::Instant::now();
-                                let r = m.mine_batch(header, &nonce_i, target, count);
-                                (r, t0.elapsed().as_millis() as u64)
-                            }),
-                        ));
+            Self::Metal(m) => m.mine_batch(header, nonce_be, target, total)?,
+            Self::Multi(pool) => {
+                let base = u64::from_be_bytes(nonce_be[56..64].try_into().expect("nonce len"));
+                let mut work = QpowWork {
+                    header: *header,
+                    nonce_be: *nonce_be,
+                    target: *target,
+                };
+                work.nonce_be[56..64].fill(0);
+                let mut done = pool
+                    .next(&work, base, total, |m, w, start, count| {
+                        let mut nonce = w.nonce_be;
+                        nonce[56..64].copy_from_slice(&start.to_be_bytes());
+                        let count = count / Self::MAX_BATCHES * m.batches_per_call();
+                        m.mine_batch(&w.header, &nonce, &w.target, count)
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("every GPU is switched off (out of VRAM)"))?;
+                return match std::mem::replace(&mut done.result, Ok((None, 0))) {
+                    Ok((hit, tested)) => {
+                        pool.succeeded(&done, tested, std::time::Duration::ZERO);
+                        Ok((hit, tested))
                     }
-                    for (i, h) in handles {
-                        results[i] = Some(h.join().unwrap_or_else(|_| {
-                            (Err(anyhow::anyhow!("qpow sub-miner panicked")), 0)
-                        }));
+                    Err(e) => {
+                        let off = pool.failed(done.card, &e);
+                        let state = if off { " (card switched off)" } else { "" };
+                        Err(e.context(format!("{}{state}", pool.name(done.card))))
                     }
-                });
-                // Per-device hashrate EMA from the assigned range / elapsed.
-                for (i, slot) in results.iter().enumerate() {
-                    if let Some((Ok(_), ms_el)) = slot {
-                        let count = ranges[i].1;
-                        if *ms_el > 0 && count > 0 {
-                            let hr = count as f64 / (*ms_el as f64 / 1000.0);
-                            if hr.is_finite() && hr > 0.0 {
-                                hashrates[i] = if hashrates[i] > 0.0 {
-                                    hashrates[i] * 0.7 + hr * 0.3
-                                } else {
-                                    hr
-                                };
-                            }
-                        }
-                    }
-                }
-                // Merge: best (lowest) nonce wins; nonces_tested is the sum.
-                let mut best: Option<QpowGpuResult> = None;
-                let mut tested: u64 = 0;
-                for slot in results {
-                    if let Some((r, _)) = slot {
-                        if let Some(res) = r? {
-                            tested = tested.saturating_add(res.nonces_tested);
-                            let better = best
-                                .as_ref()
-                                .map(|b| res.nonce.as_slice() < b.nonce.as_slice())
-                                .unwrap_or(true);
-                            if better {
-                                best = Some(res);
-                            }
-                        }
-                    }
-                }
-                if let Some(b) = best.as_mut() {
-                    b.nonces_tested = tested;
-                }
-                Ok(best)
+                };
             }
-        }
+        };
+        let tested = hit.as_ref().map_or(total, |h| h.nonces_tested);
+        Ok((hit, tested))
     }
 }
 
@@ -415,6 +364,20 @@ fn stream_weights_f32(weights: &zion_cosmic_harmony::stream_profit::StreamWeight
     ]
 }
 
+/// ZION hits collected from one kernel launch. A launch hashes thousands of
+/// nonces at once, so at pool difficulty it usually finds several.
+pub(crate) const MAX_ZION_HITS: usize = 16;
+
+/// Pairs the nonces and hashes read back from a ZION kernel.
+#[cfg(any(feature = "gpu-opencl", feature = "gpu-cuda"))]
+fn zion_hits(nonces: &[u64], hashes: &[u8]) -> Vec<(u64, [u8; 32], Option<[u8; 32]>)> {
+    nonces
+        .iter()
+        .zip(hashes.chunks_exact(32))
+        .map(|(&nonce, hash)| (nonce, hash.try_into().expect("32 bytes"), None))
+        .collect()
+}
+
 /// Trait for GPU mining backends.
 pub trait GpuMiner: Send {
     /// Human-readable device name.
@@ -468,6 +431,25 @@ pub trait GpuMiner: Send {
         nonce_start: u64,
         batch_size: u64,
     ) -> Result<GpuBatchResult>;
+
+    /// Number of cards that take work independently in [`Self::mine_next`].
+    fn card_count(&self) -> usize {
+        1
+    }
+
+    /// Pool mining: returns after the next finished kernel launch with every hit
+    /// it found. `nonces_tested` is what was really hashed, usually far less
+    /// than `batch_size`. A multi-GPU miner leaves its other cards running.
+    /// Backends without such a launch fall back to [`Self::mine_batch`].
+    fn mine_next(
+        &mut self,
+        header: MiningHeader,
+        target: DifficultyTarget,
+        nonce_start: u64,
+        batch_size: u64,
+    ) -> Result<GpuBatchResult> {
+        self.mine_batch(header, target, nonce_start, batch_size)
+    }
 
     /// Supply the pool extranonce1 bytes for protocols whose header embeds
     /// them (Equihash-family stratums put en1 inside the 32-byte nonce
@@ -844,7 +826,7 @@ impl TriGpuManager {
 /// mine_batch() calls across all detected GPU devices in parallel.
 pub struct MultiGpuMiner {
     /// One miner per GPU device.
-    miners: Vec<Box<dyn GpuMiner>>,
+    cards: card_pool::CardPool<Box<dyn GpuMiner>, (MiningHeader, DifficultyTarget), GpuBatchResult>,
     /// Cached combined device name (e.g. "RX 5600 XT + RX Vega 64").
     device_name_cache: String,
     /// Backend kind (all sub-miners share the same kind).
@@ -900,11 +882,6 @@ impl MultiGpuMiner {
     /// Create a MultiGpuMiner from a list of already-initialized sub-miners.
     pub fn new(miners: Vec<Box<dyn GpuMiner>>, kind: GpuBackendKind, algorithm: &str) -> Self {
         let n = miners.len();
-        let device_name_cache = miners
-            .iter()
-            .map(|m| m.device_name())
-            .collect::<Vec<_>>()
-            .join(" + ");
         // Per-device range-share bias for external algorithms:
         // ZION_EXT_GPU_RANGE_WEIGHT="gfx900:100,gfx1010:15" — each token is
         // name-or-class : percent. The biased device gets a proportionally
@@ -915,9 +892,11 @@ impl MultiGpuMiner {
         } else {
             vec![1.0; n]
         };
+        let cards =
+            card_pool::CardPool::new(miners.into_iter().map(|m| (m.device_name(), m)).collect());
         Self {
-            miners,
-            device_name_cache,
+            device_name_cache: cards.names(),
+            cards,
             kind,
             algorithm: algorithm.to_string(),
             // Start with equal hashrates (1.0 each) — will adapt after
@@ -935,16 +914,12 @@ impl MultiGpuMiner {
     fn handle_sub_batch_error(&mut self, i: usize, e: &anyhow::Error, op: &str) {
         let msg = format!("{e:#}");
         eprintln!("multi_gpu: sub-miner[{i}] {op} error: {msg}");
-        let is_oom = msg.contains("CL_MEM_OBJECT_ALLOCATION_FAILURE")
-            || msg.contains("MEM_OBJECT_ALLOCATION")
-            || msg.contains("(-4)")
-            || msg.to_ascii_lowercase().contains("out of memory");
-        if !is_oom || self.weight_bias[i] == 0.0 {
+        if !card_pool::is_out_of_memory(&msg) || self.weight_bias[i] == 0.0 {
             return;
         }
         self.oom_failures[i] += 1;
         if self.oom_failures[i] >= 3 {
-            let name = self.miners[i].device_name();
+            let name = self.cards.name(i);
             self.weight_bias[i] = 0.0;
             self.hashrates[i] = 0.0;
             eprintln!(
@@ -961,14 +936,14 @@ impl MultiGpuMiner {
 
     /// Number of GPU devices.
     pub fn device_count(&self) -> usize {
-        self.miners.len()
+        self.cards.len()
     }
 
     /// Compute proportional nonce ranges based on per-GPU hashrate estimates.
     /// Faster GPUs get more nonces so all GPUs finish at roughly the same
     /// time, maximizing utilization on every card.
     fn compute_weighted_ranges(&self, nonce_start: u64, batch_size: u64) -> Vec<(u64, u64)> {
-        let n = self.miners.len();
+        let n = self.cards.len();
         let total_hr: f64 = self.hashrates.iter().sum();
         if total_hr <= 0.0 || n == 0 {
             // Fallback: even split
@@ -1067,8 +1042,8 @@ impl GpuMiner for MultiGpuMiner {
     }
 
     fn update_epoch(&mut self, height: u64) -> Result<()> {
-        for m in &mut self.miners {
-            m.update_epoch(height)?;
+        for m in self.cards.miners() {
+            card_pool::lock_card(m).update_epoch(height)?;
         }
         Ok(())
     }
@@ -1077,8 +1052,8 @@ impl GpuMiner for MultiGpuMiner {
         &mut self,
         weights: &zion_cosmic_harmony::stream_profit::StreamWeights,
     ) -> Result<()> {
-        for m in &mut self.miners {
-            m.set_stream_weights(weights)?;
+        for m in self.cards.miners() {
+            card_pool::lock_card(m).set_stream_weights(weights)?;
         }
         Ok(())
     }
@@ -1090,13 +1065,83 @@ impl GpuMiner for MultiGpuMiner {
     }
 
     fn per_gpu_hashrates(&self) -> Option<Vec<(String, f64)>> {
+        // Independent cards are measured by the pool, the joint split by EMA here.
+        let independent = self.cards.hashrates();
+        if independent.iter().any(|(_, hps)| *hps > 0.0) {
+            return Some(independent);
+        }
         Some(
-            self.miners
-                .iter()
-                .map(|m| m.device_name())
-                .zip(self.hashrates.iter().copied())
+            (0..self.cards.len())
+                .map(|i| (self.cards.name(i).to_string(), self.hashrates[i]))
                 .collect(),
         )
+    }
+
+    fn card_count(&self) -> usize {
+        self.cards.len()
+    }
+
+    fn mine_next(
+        &mut self,
+        header: MiningHeader,
+        target: DifficultyTarget,
+        nonce_start: u64,
+        batch_size: u64,
+    ) -> Result<GpuBatchResult> {
+        if self.cards.len() < 2 {
+            let only = self.cards.miners().next().expect("one card");
+            let t0 = std::time::Instant::now();
+            let r =
+                card_pool::lock_card(only).mine_next(header, target, nonce_start, batch_size)?;
+            let hps = r.nonces_tested as f64 / t0.elapsed().as_secs_f64();
+            if hps.is_finite() && hps > 0.0 {
+                // 1.0 is the initial placeholder, not a measurement.
+                let old = self.hashrates[0];
+                self.hashrates[0] = if old > 1.0 {
+                    old * 0.7 + hps * 0.3
+                } else {
+                    hps
+                };
+            }
+            return Ok(r);
+        }
+        let mut done = self
+            .cards
+            .next(
+                &(header, target),
+                nonce_start,
+                batch_size,
+                |miner, (header, target), start, count| {
+                    miner.mine_next(*header, *target, start, count)
+                },
+            )
+            .ok_or_else(|| anyhow::anyhow!("every GPU is switched off (out of VRAM)"))?;
+        match std::mem::replace(&mut done.result, Ok(GpuBatchResult::default())) {
+            Ok(mut r) => {
+                let busy_ms = done.elapsed.as_millis() as u64;
+                let rest = crate::runtime::zion_gpu_duty_sleep_ms(busy_ms);
+                self.cards.succeeded(
+                    &done,
+                    r.nonces_tested,
+                    std::time::Duration::from_millis(rest),
+                );
+                r.device_name = self.cards.name(done.card).to_string();
+                Ok(r)
+            }
+            Err(e) => {
+                let off = self.cards.failed(done.card, &e);
+                tracing::warn!(
+                    "multi_gpu: batch failed on \"{}\"{}: {e:#}",
+                    self.cards.name(done.card),
+                    if off {
+                        " — card switched off, out of VRAM"
+                    } else {
+                        ""
+                    },
+                );
+                Ok(GpuBatchResult::default())
+            }
+        }
     }
 
     fn mine_batch(
@@ -1106,7 +1151,7 @@ impl GpuMiner for MultiGpuMiner {
         nonce_start: u64,
         batch_size: u64,
     ) -> Result<GpuBatchResult> {
-        let n = self.miners.len();
+        let n = self.cards.len();
         if n == 0 {
             anyhow::bail!("MultiGpuMiner has no sub-miners");
         }
@@ -1114,7 +1159,8 @@ impl GpuMiner for MultiGpuMiner {
             // Keep the per-device EMA fresh in the single-GPU path so
             // per_gpu_hashrates() reports the real rate instead of init 1.0.
             let t0 = std::time::Instant::now();
-            let r = self.miners[0].mine_batch(header, target, nonce_start, batch_size)?;
+            let r = card_pool::lock_card(self.cards.miners().next().expect("one card"))
+                .mine_batch(header, target, nonce_start, batch_size)?;
             let ms = t0.elapsed().as_millis() as u64;
             if ms > 0 && r.nonces_tested > 0 {
                 let hr = r.nonces_tested as f64 / (ms as f64 / 1000.0);
@@ -1138,8 +1184,8 @@ impl GpuMiner for MultiGpuMiner {
         // idles through this batch window instead of launching an empty kernel.
         let results: Vec<(Result<GpuBatchResult>, u64)> = std::thread::scope(|s| {
             let handles: Vec<_> = self
-                .miners
-                .iter_mut()
+                .cards
+                .miners()
                 .zip(ranges.iter())
                 .map(|(miner, (ns, sz))| {
                     let h = header;
@@ -1151,7 +1197,7 @@ impl GpuMiner for MultiGpuMiner {
                     }
                     Some(s.spawn(move || {
                         let t0 = std::time::Instant::now();
-                        let r = miner.mine_batch(h, t, ns, sz);
+                        let r = card_pool::lock_card(miner).mine_batch(h, t, ns, sz);
                         (r, t0.elapsed().as_millis() as u64)
                     }))
                 })
@@ -1182,7 +1228,7 @@ impl GpuMiner for MultiGpuMiner {
                     if !r.solutions.is_empty() && !r.device_name.is_empty() {
                         merged.device_name = r.device_name.clone();
                     } else if !r.solutions.is_empty() {
-                        merged.device_name = self.miners[i].device_name();
+                        merged.device_name = self.cards.name(i).to_string();
                     }
                     merged.solutions.extend(r.solutions);
                     if merged.solution_blob.is_none() && r.solution_blob.is_some() {
@@ -1204,13 +1250,14 @@ impl GpuMiner for MultiGpuMiner {
         nonce_start: u64,
         batch_size: u64,
     ) -> Result<GpuBatchResult> {
-        let n = self.miners.len();
+        let n = self.cards.len();
         if n == 0 {
             anyhow::bail!("MultiGpuMiner has no sub-miners");
         }
         if n == 1 {
             let t0 = std::time::Instant::now();
-            let r = self.miners[0].mine_batch_raw(raw_header, target, nonce_start, batch_size)?;
+            let r = card_pool::lock_card(self.cards.miners().next().expect("one card"))
+                .mine_batch_raw(raw_header, target, nonce_start, batch_size)?;
             let ms = t0.elapsed().as_millis() as u64;
             if ms > 0 && r.nonces_tested > 0 {
                 let hr = r.nonces_tested as f64 / (ms as f64 / 1000.0);
@@ -1230,8 +1277,8 @@ impl GpuMiner for MultiGpuMiner {
         let header_bytes: Vec<u8> = raw_header.to_vec();
         let results: Vec<(Result<GpuBatchResult>, u64)> = std::thread::scope(|s| {
             let handles: Vec<_> = self
-                .miners
-                .iter_mut()
+                .cards
+                .miners()
                 .zip(ranges.iter())
                 .map(|(miner, (ns, sz))| {
                     let hb = header_bytes.clone();
@@ -1243,7 +1290,7 @@ impl GpuMiner for MultiGpuMiner {
                     }
                     Some(s.spawn(move || {
                         let t0 = std::time::Instant::now();
-                        let r = miner.mine_batch_raw(&hb, t, ns, sz);
+                        let r = card_pool::lock_card(miner).mine_batch_raw(&hb, t, ns, sz);
                         (r, t0.elapsed().as_millis() as u64)
                     }))
                 })
@@ -1273,7 +1320,7 @@ impl GpuMiner for MultiGpuMiner {
                     if !r.solutions.is_empty() && !r.device_name.is_empty() {
                         merged.device_name = r.device_name.clone();
                     } else if !r.solutions.is_empty() {
-                        merged.device_name = self.miners[i].device_name();
+                        merged.device_name = self.cards.name(i).to_string();
                     }
                     merged.solutions.extend(r.solutions);
                     if merged.solution_blob.is_none() && r.solution_blob.is_some() {
@@ -1297,19 +1344,20 @@ impl GpuMiner for MultiGpuMiner {
 
     fn benchmark(&mut self, secs: f64) -> Result<(u64, f64, f64)> {
         // Benchmark all sub-miners in parallel and sum the hashrates.
-        let n = self.miners.len();
+        let n = self.cards.len();
         if n == 0 {
             anyhow::bail!("MultiGpuMiner has no sub-miners");
         }
         if n == 1 {
-            return self.miners[0].benchmark(secs);
+            return card_pool::lock_card(self.cards.miners().next().expect("one card"))
+                .benchmark(secs);
         }
 
         let results: Vec<Result<(u64, f64, f64)>> = std::thread::scope(|s| {
             let handles: Vec<_> = self
-                .miners
-                .iter_mut()
-                .map(|miner| s.spawn(move || miner.benchmark(secs)))
+                .cards
+                .miners()
+                .map(|miner| s.spawn(move || card_pool::lock_card(miner).benchmark(secs)))
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
@@ -2071,7 +2119,7 @@ pub fn resolve_auto_backend() -> GpuBackendKind {
     }
 
     #[cfg(feature = "gpu-cuda")]
-    {
+    if cuda_runtime_available() {
         return GpuBackendKind::Cuda;
     }
 
@@ -2872,11 +2920,28 @@ pub fn create_gpu_backend(
     create_gpu_backend_inner(kind, work_size, algorithm, coin, None)
 }
 
-/// `ocl::Platform::list()` panics internally when no OpenCL ICD is installed
-/// (e.g. CUDA-only vast.ai containers) — contain the panic, return empty.
+/// `ocl::Platform::list()` retries for 10 seconds and then panics when no OpenCL
+/// driver is installed. Startup asks several times, so look first.
 #[cfg(feature = "gpu-opencl")]
 pub(crate) fn safe_platform_list() -> Vec<ocl::Platform> {
+    if !opencl_driver_present() {
+        return Vec::new();
+    }
     std::panic::catch_unwind(ocl::Platform::list).unwrap_or_default()
+}
+
+/// The loader can report nothing for a moment while it is still waking up.
+#[cfg(feature = "gpu-opencl")]
+fn opencl_driver_present() -> bool {
+    (0..5).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mut count = 0;
+        // SAFETY: with zero entries the call only writes `count`.
+        let status = unsafe { ocl::ffi::clGetPlatformIDs(0, std::ptr::null_mut(), &mut count) };
+        status == 0 && count > 0
+    })
 }
 
 /// Count the number of OpenCL GPU devices across all platforms.
@@ -3058,6 +3123,23 @@ pub(crate) fn device_matches_filter(name: &str, global_idx: usize, filter: &[Str
         })
 }
 
+/// Maps OpenCL GPUs to CUDA ordinals: `Some(ordinal)` for NVIDIA cards, `None`
+/// for the rest. `gpus` holds `(name, is_nvidia)` in global order — the order of
+/// `--print-hardware-json`, which the desktop client and `--gpu-id` use. CUDA
+/// numbers only NVIDIA cards and may sort them differently, so the two
+/// numberings must never be mixed; cards are paired by name.
+pub(crate) fn cuda_ordinals(gpus: &[(String, bool)], cuda_names: &[String]) -> Vec<Option<usize>> {
+    let mut taken = vec![false; cuda_names.len()];
+    gpus.iter()
+        .map(|(name, is_nvidia)| {
+            let ordinal = (0..cuda_names.len())
+                .find(|&i| *is_nvidia && !taken[i] && cuda_names[i].eq_ignore_ascii_case(name))?;
+            taken[ordinal] = true;
+            Some(ordinal)
+        })
+        .collect()
+}
+
 /// Whether a GPU should be reserved for the external (AuxPoW) stream.
 /// `ZION_ZANO_RESERVE` env wins when set; the default is ON for internal
 /// builds and OFF for `public_build` — public/commercial users expect every
@@ -3146,6 +3228,13 @@ pub(crate) fn enumerate_opencl_gpu_devices() -> Vec<GpuDeviceInfo> {
         }
     }
     devices
+}
+
+#[cfg(feature = "gpu-opencl")]
+impl GpuDeviceInfo {
+    pub(crate) fn is_nvidia(&self) -> bool {
+        self.platform_name.to_ascii_lowercase().contains("nvidia")
+    }
 }
 
 /// List all OpenCL GPU device names in global enumeration order.
@@ -3926,7 +4015,6 @@ pub mod opencl_deeksha_lite {
     use zion_cosmic_harmony::gpu::opencl_kernel;
 
     const DL_SCRATCHPAD_BYTES: usize = 512 * 1024; // 512 KiB per thread (Ekam v2 lite, v3.2 ASIC-hardened)
-    const SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
     pub struct OpenClDeekshaLiteMiner {
         pro_que: ProQue,
@@ -4196,10 +4284,12 @@ pub mod opencl_deeksha_lite {
                 .build()?;
             let result_nonce_buf = Buffer::<u64>::builder()
                 .queue(q.clone())
-                .len(1)
-                .copy_host_slice(&[SENTINEL])
+                .len(MAX_ZION_HITS)
                 .build()?;
-            let result_hash_buf = Buffer::<u8>::builder().queue(q.clone()).len(32).build()?;
+            let result_hash_buf = Buffer::<u8>::builder()
+                .queue(q.clone())
+                .len(32 * MAX_ZION_HITS)
+                .build()?;
             // Dedicated read queue for double-buffered async readback.
             // Using a separate queue allows the GPU to execute the next kernel
             // on the compute queue while a buffer read is in-flight on this queue.
@@ -4223,6 +4313,7 @@ pub mod opencl_deeksha_lite {
                 .arg(&result_flag_buf) // 7
                 .arg(&result_nonce_buf) // 8
                 .arg(&result_hash_buf) // 9
+                .arg(1u32) // 10: max_hits
                 .build()
                 .map_err(|e| anyhow::anyhow!("kernel build failed: {e}"))?;
             let algorithm = "ekam_deeksha".to_string();
@@ -4258,59 +4349,16 @@ pub mod opencl_deeksha_lite {
         }
     }
 
-    impl GpuMiner for OpenClDeekshaLiteMiner {
-        fn device_name(&self) -> String {
-            self.device_name_cached.clone()
-        }
-
-        fn backend_kind(&self) -> GpuBackendKind {
-            GpuBackendKind::OpenCL
-        }
-
-        fn algorithm(&self) -> String {
-            self.algorithm.clone()
-        }
-
-        fn suppress_mismatch_warnings(&self) -> bool {
-            false
-        }
-
-        fn set_stream_weights(
-            &mut self,
-            weights: &zion_cosmic_harmony::stream_profit::StreamWeights,
-        ) -> Result<()> {
-            // ZION_GPU_NO_STREAM_BYPRODUCT=1 disables the stream byproduct work
-            // in the kernel (extra keccak/AES/SHA3 calls per hash). This can
-            // improve hashrate by 20-30% on GPUs where the byproduct work is
-            // a significant overhead relative to the base hash.
-            let weights = if std::env::var("ZION_GPU_NO_STREAM_BYPRODUCT")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-            {
-                &zion_cosmic_harmony::stream_profit::StreamWeights::default()
-            } else {
-                weights
-            };
-            let arr = stream_weights_f32(weights);
-            self.stream_weights_buf.write(&arr[..]).enq()?;
-            self.pro_que.queue().finish()?;
-            if std::env::var("ZION_QUIET")
-                .map(|v| v == "1")
-                .unwrap_or(false)
-            {
-                // suppressed in quiet/sticky mode
-            } else {
-                println!("gpu_opencl_lite_stream_weights {}", weights.describe());
-            }
-            Ok(())
-        }
-
-        fn mine_batch(
+    impl OpenClDeekshaLiteMiner {
+        /// Scans `batch_size` nonces. With `max_hits` = 1 the remaining launches
+        /// stop at the first hit, otherwise all hits are collected.
+        fn scan(
             &mut self,
             header: MiningHeader,
             target: DifficultyTarget,
             nonce_start: u64,
             batch_size: u64,
+            max_hits: usize,
         ) -> Result<GpuBatchResult> {
             let header_bytes = header.to_bytes();
             let header_80 = &header_bytes[..80.min(header_bytes.len())];
@@ -4349,9 +4397,7 @@ pub mod opencl_deeksha_lite {
                 {
                     let guard = GpuGuard::new();
                     let flag_zero: [u32; 1] = [0u32];
-                    let sentinel_slice: [u64; 1] = [SENTINEL];
                     self.result_flag_buf.write(&flag_zero[..]).enq()?;
-                    self.result_nonce_buf.write(&sentinel_slice[..]).enq()?;
                     if guard.was_caught() {
                         self.recovery_attempts += 1;
                         anyhow::bail!(
@@ -4381,6 +4427,7 @@ pub mod opencl_deeksha_lite {
                     self.kernel.set_arg(1, current_nonce)?;
                     self.kernel.set_arg(2, chunk as u32)?;
                     self.kernel.set_arg(6, target_u32)?; // on-device target check
+                    self.kernel.set_arg(10, max_hits as u32)?;
 
                     {
                         let guard = GpuGuard::new();
@@ -4420,15 +4467,17 @@ pub mod opencl_deeksha_lite {
                     }
                 }
 
-                // Read only the result nonce + hash (40 bytes, not 256KB+)
-                let mut all_solutions = Vec::new();
-                let mut nonce_out = [SENTINEL; 1];
-                self.result_nonce_buf.read(&mut nonce_out[..]).enq()?;
-                if nonce_out[0] != SENTINEL {
-                    let mut hash_out = [0u8; 32];
-                    self.result_hash_buf.read(&mut hash_out[..]).enq()?;
-                    all_solutions.push((nonce_out[0], hash_out, None));
+                // Read back only the hits, not every hash.
+                let mut count = [0u32; 1];
+                self.result_flag_buf.read(&mut count[..]).enq()?;
+                let count = (count[0] as usize).min(max_hits);
+                let mut nonces = vec![0u64; count];
+                let mut hashes = vec![0u8; 32 * count];
+                if count > 0 {
+                    self.result_nonce_buf.read(&mut nonces[..]).enq()?;
+                    self.result_hash_buf.read(&mut hashes[..]).enq()?;
                 }
+                let all_solutions = zion_hits(&nonces, &hashes);
 
                 return Ok(GpuBatchResult {
                     nonces_tested: total_tested,
@@ -4695,6 +4744,75 @@ pub mod opencl_deeksha_lite {
                 })
             }
         }
+    }
+
+    impl GpuMiner for OpenClDeekshaLiteMiner {
+        fn device_name(&self) -> String {
+            self.device_name_cached.clone()
+        }
+
+        fn backend_kind(&self) -> GpuBackendKind {
+            GpuBackendKind::OpenCL
+        }
+
+        fn algorithm(&self) -> String {
+            self.algorithm.clone()
+        }
+
+        fn suppress_mismatch_warnings(&self) -> bool {
+            false
+        }
+
+        fn set_stream_weights(
+            &mut self,
+            weights: &zion_cosmic_harmony::stream_profit::StreamWeights,
+        ) -> Result<()> {
+            // ZION_GPU_NO_STREAM_BYPRODUCT=1 disables the stream byproduct work
+            // in the kernel (extra keccak/AES/SHA3 calls per hash). This can
+            // improve hashrate by 20-30% on GPUs where the byproduct work is
+            // a significant overhead relative to the base hash.
+            let weights = if std::env::var("ZION_GPU_NO_STREAM_BYPRODUCT")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+            {
+                &zion_cosmic_harmony::stream_profit::StreamWeights::default()
+            } else {
+                weights
+            };
+            let arr = stream_weights_f32(weights);
+            self.stream_weights_buf.write(&arr[..]).enq()?;
+            self.pro_que.queue().finish()?;
+            if std::env::var("ZION_QUIET")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+            {
+                // suppressed in quiet/sticky mode
+            } else {
+                println!("gpu_opencl_lite_stream_weights {}", weights.describe());
+            }
+            Ok(())
+        }
+
+        fn mine_batch(
+            &mut self,
+            header: MiningHeader,
+            target: DifficultyTarget,
+            nonce_start: u64,
+            batch_size: u64,
+        ) -> Result<GpuBatchResult> {
+            self.scan(header, target, nonce_start, batch_size, 1)
+        }
+
+        fn mine_next(
+            &mut self,
+            header: MiningHeader,
+            target: DifficultyTarget,
+            nonce_start: u64,
+            batch_size: u64,
+        ) -> Result<GpuBatchResult> {
+            let launch = batch_size.min(self.work_size as u64);
+            self.scan(header, target, nonce_start, launch, MAX_ZION_HITS)
+        }
 
         fn benchmark(&mut self, secs: f64) -> Result<(u64, f64, f64)> {
             let header = MiningHeader {
@@ -4924,7 +5042,6 @@ pub mod cuda_deeksha_lite {
 
     const CUDA_KERNEL_SRC: &str = include_str!("kernels/cuda/ekam_deeksha.cu");
     const SCRATCHPAD_BYTES: usize = 524_288; // 512 KiB per thread (v3.2 ASIC-hardened)
-    const SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFFF;
     const DEFAULT_WORK_SIZE_CAP: usize = 65_536; // 16GB VRAM for 24GB GPU
     const OPTIMAL_TPB: u32 = 128; // Must match __launch_bounds__(128, 2) in kernel
 
@@ -4959,8 +5076,7 @@ pub mod cuda_deeksha_lite {
         }
 
         pub fn new(work_size: usize) -> Result<Self> {
-            let dev =
-                CudaDevice::new(0).map_err(|e| anyhow::anyhow!("CUDA device init failed: {e}"))?;
+            let dev = crate::gpu::open_cuda_device(0)?;
 
             let device_name = dev
                 .name()
@@ -5006,10 +5122,10 @@ pub mod cuda_deeksha_lite {
                 .alloc_zeros::<u8>(actual_work_size * SCRATCHPAD_BYTES)
                 .map_err(|e| anyhow::anyhow!("scratchpad alloc: {e}"))?;
             let result_nonce = dev
-                .htod_copy(vec![SENTINEL])
+                .alloc_zeros::<u64>(1 + MAX_ZION_HITS)
                 .map_err(|e| anyhow::anyhow!("result_nonce alloc: {e}"))?;
             let result_hash = dev
-                .alloc_zeros::<u8>(32)
+                .alloc_zeros::<u8>(32 * MAX_ZION_HITS)
                 .map_err(|e| anyhow::anyhow!("result_hash alloc: {e}"))?;
             // output_hashes_buf: kernel no longer writes per-thread hashes to global
             // memory (eliminated as pure overhead). We keep a minimal 1-byte allocation
@@ -5037,6 +5153,121 @@ pub mod cuda_deeksha_lite {
                 result_hash,
                 output_hashes_buf,
                 pending: None,
+            })
+        }
+    }
+
+    impl CudaDeekshaLiteMiner {
+        fn reset_hits(&mut self) -> Result<()> {
+            self.dev
+                .htod_copy_into(vec![0; 1 + MAX_ZION_HITS], &mut self.result_nonce)
+                .map_err(|e| anyhow::anyhow!("reset hits: {e}"))
+        }
+
+        /// Hits of the launches since `reset_hits`; the device must be idle.
+        fn read_hits(&self, max_hits: usize) -> Result<Vec<(u64, [u8; 32], Option<[u8; 32]>)>> {
+            let nonces = self
+                .dev
+                .dtoh_sync_copy(&self.result_nonce)
+                .map_err(|e| anyhow::anyhow!("result_nonce download: {e}"))?;
+            let count = (nonces[0] as usize).min(max_hits);
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            let hashes = self
+                .dev
+                .dtoh_sync_copy(&self.result_hash)
+                .map_err(|e| anyhow::anyhow!("result_hash download: {e}"))?;
+            Ok(zion_hits(&nonces[1..=count], &hashes))
+        }
+
+        /// Scans `batch_size` nonces. With `max_hits` = 1 the remaining launches
+        /// stop at the first hit, otherwise all hits are collected.
+        fn scan(
+            &mut self,
+            header: MiningHeader,
+            target: DifficultyTarget,
+            nonce_start: u64,
+            batch_size: u64,
+            max_hits: usize,
+        ) -> Result<GpuBatchResult> {
+            let header_bytes = header.to_bytes();
+            let keccak_state = Self::precompute_header_keccak_state(&header_bytes);
+            self.dev
+                .htod_copy_into(keccak_state.to_vec(), &mut self.header_state_buf)
+                .map_err(|e| anyhow::anyhow!("header_state upload: {e}"))?;
+
+            let target_u32 = u32::from_be_bytes([
+                target.bytes[0],
+                target.bytes[1],
+                target.bytes[2],
+                target.bytes[3],
+            ]);
+
+            let mut total_tested = 0u64;
+            let mut current_nonce = nonce_start;
+            let mut left = batch_size;
+
+            let func = self
+                .dev
+                .get_func("ekam_deeksha", "ekam_deeksha_mine")
+                .ok_or_else(|| anyhow::anyhow!("ekam_deeksha_mine kernel not found"))?;
+
+            let threads_per_block: u32 = std::env::var("ZION_CUDA_TPB")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(OPTIMAL_TPB);
+
+            self.reset_hits()?;
+
+            while left > 0 {
+                let chunk = (left as usize).min(self.work_size) as u32;
+                let blocks = chunk.div_ceil(threads_per_block);
+                let cfg = LaunchConfig {
+                    grid_dim: (blocks, 1, 1),
+                    block_dim: (threads_per_block, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+
+                unsafe {
+                    func.clone()
+                        .launch(
+                            cfg,
+                            (
+                                &self.header_state_buf,
+                                current_nonce,
+                                chunk,
+                                &self.output_hashes_buf,
+                                &self.scratchpad_buf,
+                                target_u32,
+                                &mut self.result_nonce,
+                                &mut self.result_hash,
+                                max_hits as u32,
+                            ),
+                        )
+                        .map_err(|e| anyhow::anyhow!("kernel launch: {e}"))?;
+                }
+
+                total_tested += chunk as u64;
+                current_nonce += chunk as u64;
+                left = left.saturating_sub(chunk as u64);
+
+                // No inter-chunk sync here — the in-kernel sentinel (atomicAdd
+                // check at kernel entry) handles early-exit for remaining chunks.
+                // All chunks are launched back-to-back; single sync at the end.
+            }
+
+            self.dev
+                .synchronize()
+                .map_err(|e| anyhow::anyhow!("device sync: {e}"))?;
+
+            let all_solutions = self.read_hits(max_hits)?;
+
+            Ok(GpuBatchResult {
+                solutions: all_solutions,
+                solution_blob: None,
+                nonces_tested: total_tested,
+                device_name: self.device_name_cached.clone(),
             })
         }
     }
@@ -5069,99 +5300,18 @@ pub mod cuda_deeksha_lite {
             nonce_start: u64,
             batch_size: u64,
         ) -> Result<GpuBatchResult> {
-            let header_bytes = header.to_bytes();
-            let keccak_state = Self::precompute_header_keccak_state(&header_bytes);
-            self.dev
-                .htod_copy_into(keccak_state.to_vec(), &mut self.header_state_buf)
-                .map_err(|e| anyhow::anyhow!("header_state upload: {e}"))?;
+            self.scan(header, target, nonce_start, batch_size, 1)
+        }
 
-            let target_u32 = u32::from_be_bytes([
-                target.bytes[0],
-                target.bytes[1],
-                target.bytes[2],
-                target.bytes[3],
-            ]);
-
-            let mut all_solutions = Vec::new();
-            let mut total_tested = 0u64;
-            let mut current_nonce = nonce_start;
-            let mut left = batch_size;
-
-            let func = self
-                .dev
-                .get_func("ekam_deeksha", "ekam_deeksha_mine")
-                .ok_or_else(|| anyhow::anyhow!("ekam_deeksha_mine kernel not found"))?;
-
-            let threads_per_block: u32 = std::env::var("ZION_CUDA_TPB")
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(OPTIMAL_TPB);
-
-            self.dev
-                .htod_copy_into(vec![SENTINEL], &mut self.result_nonce)
-                .map_err(|e| anyhow::anyhow!("reset sentinel: {e}"))?;
-
-            while left > 0 {
-                let chunk = (left as usize).min(self.work_size) as u32;
-                let blocks = chunk.div_ceil(threads_per_block);
-                let cfg = LaunchConfig {
-                    grid_dim: (blocks, 1, 1),
-                    block_dim: (threads_per_block, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-
-                unsafe {
-                    func.clone()
-                        .launch(
-                            cfg,
-                            (
-                                &self.header_state_buf,
-                                current_nonce,
-                                chunk,
-                                &self.output_hashes_buf,
-                                &self.scratchpad_buf,
-                                target_u32,
-                                &mut self.result_nonce,
-                                &mut self.result_hash,
-                            ),
-                        )
-                        .map_err(|e| anyhow::anyhow!("kernel launch: {e}"))?;
-                }
-
-                total_tested += chunk as u64;
-                current_nonce += chunk as u64;
-                left = left.saturating_sub(chunk as u64);
-
-                // No inter-chunk sync here — the in-kernel sentinel (atomicAdd
-                // check at kernel entry) handles early-exit for remaining chunks.
-                // All chunks are launched back-to-back; single sync at the end.
-            }
-
-            self.dev
-                .synchronize()
-                .map_err(|e| anyhow::anyhow!("device sync: {e}"))?;
-
-            let result_nonce_host = self
-                .dev
-                .dtoh_sync_copy(&self.result_nonce)
-                .map_err(|e| anyhow::anyhow!("result_nonce download: {e}"))?;
-
-            if result_nonce_host[0] != SENTINEL {
-                let result_hash_host = self
-                    .dev
-                    .dtoh_sync_copy(&self.result_hash)
-                    .map_err(|e| anyhow::anyhow!("result_hash download: {e}"))?;
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(&result_hash_host);
-                all_solutions.push((result_nonce_host[0], hash, None));
-            }
-
-            Ok(GpuBatchResult {
-                solutions: all_solutions,
-                solution_blob: None,
-                nonces_tested: total_tested,
-                device_name: self.device_name_cached.clone(),
-            })
+        fn mine_next(
+            &mut self,
+            header: MiningHeader,
+            target: DifficultyTarget,
+            nonce_start: u64,
+            batch_size: u64,
+        ) -> Result<GpuBatchResult> {
+            let launch = batch_size.min(self.work_size as u64);
+            self.scan(header, target, nonce_start, launch, MAX_ZION_HITS)
         }
 
         fn mine_batch_raw(
@@ -5212,9 +5362,7 @@ pub mod cuda_deeksha_lite {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(OPTIMAL_TPB);
 
-            self.dev
-                .htod_copy_into(vec![SENTINEL], &mut self.result_nonce)
-                .map_err(|e| anyhow::anyhow!("reset sentinel: {e}"))?;
+            self.reset_hits()?;
 
             let mut total_tested = 0u64;
             let mut current_nonce = nonce_start;
@@ -5242,6 +5390,7 @@ pub mod cuda_deeksha_lite {
                                 target_u32,
                                 &mut self.result_nonce,
                                 &mut self.result_hash,
+                                1u32,
                             ),
                         )
                         .map_err(|e| anyhow::anyhow!("kernel launch: {e}"))?;
@@ -5272,21 +5421,7 @@ pub mod cuda_deeksha_lite {
                 .synchronize()
                 .map_err(|e| anyhow::anyhow!("device sync: {e}"))?;
 
-            let result_nonce_host = self
-                .dev
-                .dtoh_sync_copy(&self.result_nonce)
-                .map_err(|e| anyhow::anyhow!("result_nonce download: {e}"))?;
-
-            let mut all_solutions = Vec::new();
-            if result_nonce_host[0] != SENTINEL {
-                let result_hash_host = self
-                    .dev
-                    .dtoh_sync_copy(&self.result_hash)
-                    .map_err(|e| anyhow::anyhow!("result_hash download: {e}"))?;
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(&result_hash_host);
-                all_solutions.push((result_nonce_host[0], hash, None));
-            }
+            let all_solutions = self.read_hits(1)?;
 
             Ok(GpuBatchResult {
                 solutions: all_solutions,
@@ -5846,6 +5981,58 @@ pub struct GpuInfo {
     pub power_w: Option<u32>,
 }
 
+/// Runs a CUDA library probe and reports whether it finished without panicking.
+///
+/// `cudarc` loads `libcuda` / `libnvrtc` lazily and **panics** when the shared
+/// library is missing. The panic hook is silenced for the probe so users
+/// without an NVIDIA driver do not see a scary backtrace on every start.
+#[cfg(feature = "gpu-cuda")]
+fn cuda_probe(probe: impl FnOnce() -> bool + std::panic::UnwindSafe) -> bool {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let ok = std::panic::catch_unwind(probe).unwrap_or(false);
+    std::panic::set_hook(previous);
+    ok
+}
+
+/// `true` when the NVIDIA driver library is present and initialises.
+/// Every CUDA entry point must check this (or [`cuda_runtime_available`])
+/// first — a `gpu-cuda` build also runs on AMD, Intel and CPU-only machines.
+#[cfg(feature = "gpu-cuda")]
+pub fn cuda_driver_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| cuda_probe(|| cudarc::driver::result::init().is_ok()))
+}
+
+/// `true` when CUDA kernels can actually be compiled and run: driver, at least
+/// one device, and `nvrtc`. NVRTC ships with the CUDA toolkit, **not** with the
+/// driver, so a plain NVIDIA desktop has the driver but must use OpenCL.
+#[cfg(feature = "gpu-cuda")]
+pub fn cuda_runtime_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        cuda_driver_available()
+            && cudarc::driver::result::device::get_count().unwrap_or(0) > 0
+            && cuda_probe(|| {
+                // SAFETY: only forces the lazy `dlopen`; no NVRTC call is made.
+                let _ = unsafe { cudarc::nvrtc::sys::lib() };
+                true
+            })
+    })
+}
+
+/// Opens a CUDA device, returning an error (never a panic) without CUDA.
+#[cfg(feature = "gpu-cuda")]
+pub(crate) fn open_cuda_device(
+    ordinal: usize,
+) -> Result<std::sync::Arc<cudarc::driver::CudaDevice>> {
+    if !cuda_runtime_available() {
+        anyhow::bail!("CUDA is not available (NVIDIA driver or nvrtc library missing)");
+    }
+    cudarc::driver::CudaDevice::new(ordinal)
+        .map_err(|e| anyhow::anyhow!("CUDA device init failed: {e}"))
+}
+
 /// Detect available GPU devices and print a summary.
 pub fn detect_gpus() -> Vec<String> {
     #[allow(unused_mut)]
@@ -5876,7 +6063,7 @@ pub fn detect_gpus() -> Vec<String> {
 
     // CUDA device detection
     #[cfg(feature = "gpu-cuda")]
-    {
+    if cuda_driver_available() {
         if let Ok(dev) = cudarc::driver::CudaDevice::new(0) {
             let name = dev
                 .name()
@@ -5900,7 +6087,7 @@ pub fn detect_gpus() -> Vec<String> {
 fn query_cuda_details() -> Vec<GpuInfo> {
     use cudarc::driver::{result, sys};
     let mut out = Vec::new();
-    if result::init().is_err() {
+    if !cuda_driver_available() {
         return out;
     }
     let count = match result::device::get_count() {
@@ -6109,6 +6296,95 @@ fn query_metal_details() -> Vec<GpuInfo> {
 
 #[cfg(test)]
 mod tests {
+    /// A `gpu-cuda` build must survive machines without an NVIDIA driver:
+    /// `cudarc` panics when `libcuda` is missing, which used to kill hardware
+    /// detection on every AMD / Intel / CPU-only PC.
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cuda_build_does_not_panic_without_nvidia_driver() {
+        if super::cuda_runtime_available() {
+            return; // real CUDA machine — covered by the on-device tests
+        }
+        assert!(super::open_cuda_device(0).is_err());
+        assert!(super::cuda_deeksha_lite::CudaDeekshaLiteMiner::new(1).is_err());
+        assert!(super::pearl_cuda::PearlCudaMiner::new(1).is_err());
+        assert!(super::cuda_external::CudaExternalMiner::new("kheavyhash", 1).is_err());
+        let _ = super::detect_gpus();
+        let _ = super::query_gpu_details();
+    }
+
+    /// One launch must return every share the CPU finds among the same nonces.
+    #[cfg(any(feature = "gpu-opencl", feature = "gpu-cuda"))]
+    fn one_launch_finds_what_the_cpu_finds(kind: GpuBackendKind) {
+        use rayon::prelude::*;
+        use zion_cosmic_harmony::PowAlgorithm as _;
+        const LAUNCH: u64 = 1024;
+        let mut gpu = create_gpu_backend_inner(kind, LAUNCH as usize, "ekam_deeksha", "", None)
+            .expect("GPU init");
+        let header: [u8; 80] = std::array::from_fn(|i| (i as u8).wrapping_mul(29));
+        let header = MiningHeader::from_bytes(header);
+        let bytes = header.to_bytes();
+        // About eight hits per launch, so they fit `MAX_ZION_HITS`.
+        let mut target = [0xffu8; 32];
+        target[0] = 0x01;
+        for start in [0u64, 0x0123_4567_89ab_cdef] {
+            let found = gpu
+                .mine_next(header, DifficultyTarget { bytes: target }, start, 1 << 20)
+                .expect("launch");
+            assert_eq!(found.nonces_tested, LAUNCH);
+            let mut found: Vec<u64> = found.solutions.iter().map(|hit| hit.0).collect();
+            found.sort_unstable();
+            let expected: Vec<u64> = (start..start + LAUNCH)
+                .into_par_iter()
+                .filter(|&nonce| {
+                    zion_cosmic_harmony::EkamDeeksha::new().verify(&bytes, nonce, &target)
+                })
+                .collect();
+            assert!(expected.len() > 1, "the test needs several hits");
+            assert_eq!(found, expected);
+        }
+    }
+
+    #[cfg(feature = "gpu-opencl")]
+    #[test]
+    #[ignore = "requires an OpenCL device"]
+    fn opencl_zion_launch_returns_every_share() {
+        one_launch_finds_what_the_cpu_finds(GpuBackendKind::OpenCL);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_zion_launch_returns_every_share() {
+        one_launch_finds_what_the_cpu_finds(GpuBackendKind::Cuda);
+    }
+
+    /// AMD is global card 0 and NVIDIA card 1, but NVIDIA is CUDA ordinal 0.
+    /// Mixing the numberings mined QTC on the wrong card.
+    #[test]
+    fn cuda_ordinals_follow_the_card_not_its_global_index() {
+        let gpu = |name: &str, nvidia| (name.to_string(), nvidia);
+        let amd = gpu("gfx1010:xnack-", false);
+        let ti = gpu("NVIDIA GeForce GTX 1070 Ti", true);
+        let rtx = gpu("NVIDIA GeForce RTX 3080", true);
+        let names = |list: &[&(String, bool)]| list.iter().map(|g| g.0.clone()).collect::<Vec<_>>();
+
+        let mixed = [amd.clone(), ti.clone()];
+        assert_eq!(cuda_ordinals(&mixed, &names(&[&ti])), [None, Some(0)]);
+        // CUDA lists the fastest card first.
+        let two = [ti.clone(), amd.clone(), rtx.clone()];
+        assert_eq!(
+            cuda_ordinals(&two, &names(&[&rtx, &ti])),
+            [Some(1), None, Some(0)]
+        );
+        // Two identical cards get different ordinals; a hidden one gets none.
+        let twins = [ti.clone(), ti.clone(), ti.clone()];
+        assert_eq!(
+            cuda_ordinals(&twins, &names(&[&ti, &ti])),
+            [Some(0), Some(1), None]
+        );
+    }
+
     use super::*;
     #[cfg(all(feature = "gpu-metal", target_os = "macos"))]
     use zion_cosmic_harmony::EkamDeeksha;

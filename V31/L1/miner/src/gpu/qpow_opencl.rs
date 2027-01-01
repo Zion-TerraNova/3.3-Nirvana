@@ -24,6 +24,12 @@ use crate::auxpow::qpow;
 const POSEIDON2_CL: &str = include_str!("../../csrc/opencl/poseidon2_kernel.cl");
 
 const QPOW_KERNEL: &str = "qpow_mine";
+/// Work items per launch. Longer scans are queued as several launches: the card
+/// then never waits for a busy CPU between them, and each one stays short
+/// enough for a desktop that shares the card.
+const LAUNCH_THREADS: usize = 1 << 22;
+/// Batches worth queueing at once on a card that finishes one in ~45 ms.
+const FAST_CARD_BATCHES: u64 = 4;
 /// Candidate slots recorded per launch (mirrors upstream `MAX_HITS`).
 const MAX_HITS: usize = 8;
 /// u32[9]: hit count + up to `MAX_HITS` logical indices.
@@ -44,6 +50,10 @@ pub struct QpowOpenclMiner {
     start_nonce_buf: Buffer<u32>,
     target_buf: Buffer<u32>,
     dispatch_buf: Buffer<u32>,
+    /// Bound to the buffers above once; creating it per batch costs milliseconds.
+    kernel: Kernel,
+    /// Whether the kernel runs its native AMD path.
+    amd_isa: bool,
 }
 
 impl QpowOpenclMiner {
@@ -122,6 +132,18 @@ impl QpowOpenclMiner {
             .build()
             .map_err(|e| anyhow::anyhow!("qpow dispatch alloc: {e}"))?;
 
+        let kernel = Kernel::builder()
+            .queue(q.clone())
+            .program(pro_que.program())
+            .name(QPOW_KERNEL)
+            .arg(&results_buf)
+            .arg(&midstate_buf)
+            .arg(&start_nonce_buf)
+            .arg(&target_buf)
+            .arg(&dispatch_buf)
+            .build()
+            .map_err(|e| anyhow::anyhow!("qpow kernel build: {e}"))?;
+
         crate::ext_info!(
             "gpu_qpow_opencl_init platform=\"{}\" device=\"{}\" mode={} work_size={} lws={} npt={}",
             platform_name,
@@ -148,7 +170,18 @@ impl QpowOpenclMiner {
             start_nonce_buf,
             target_buf,
             dispatch_buf,
+            kernel,
+            amd_isa,
         })
+    }
+
+    /// How many standard batches one call should scan.
+    pub fn batches_per_call(&self) -> u64 {
+        if self.amd_isa {
+            FAST_CARD_BATCHES
+        } else {
+            1
+        }
     }
 
     pub fn device_name(&self) -> String {
@@ -193,79 +226,35 @@ impl QpowOpenclMiner {
         let total_threads = total32.div_ceil(npt);
         let gws = (total_threads as usize).div_ceil(self.local_size) * self.local_size;
 
-        let t_up = std::time::Instant::now();
-        // Reset + upload
-        self.results_buf
-            .write(&vec![0u32; RESULT_WORDS])
-            .enq()
-            .map_err(|e| anyhow::anyhow!("qpow results reset: {e}"))?;
-        self.midstate_buf
-            .write(&midstate32.to_vec())
-            .enq()
-            .map_err(|e| anyhow::anyhow!("qpow midstate upload: {e}"))?;
-        self.start_nonce_buf
-            .write(&start_nonce.to_vec())
-            .enq()
-            .map_err(|e| anyhow::anyhow!("qpow nonce upload: {e}"))?;
-        self.target_buf
-            .write(&target_limbs.to_vec())
-            .enq()
-            .map_err(|e| anyhow::anyhow!("qpow target upload: {e}"))?;
-        self.dispatch_buf
-            .write(&vec![total_threads, npt, total32])
-            .enq()
-            .map_err(|e| anyhow::anyhow!("qpow dispatch upload: {e}"))?;
-
-        let kernel = Kernel::builder()
-            .queue(self.pro_que.queue().clone())
-            .program(self.pro_que.program())
-            .name(QPOW_KERNEL)
-            .arg(&self.results_buf)
-            .arg(&self.midstate_buf)
-            .arg(&self.start_nonce_buf)
-            .arg(&self.target_buf)
-            .arg(&self.dispatch_buf)
-            .build()
-            .map_err(|e| anyhow::anyhow!("qpow kernel build: {e}"))?;
-
-        let up_ms = t_up.elapsed();
-        let t_kern = std::time::Instant::now();
-        unsafe {
-            kernel
-                .cmd()
-                .global_work_size(gws)
-                .local_work_size(self.local_size)
-                .enq()
-                .map_err(|e| anyhow::anyhow!("qpow launch: {e}"))?;
-        }
-        self.pro_que
-            .queue()
-            .finish()
-            .map_err(|e| anyhow::anyhow!("qpow queue finish: {e}"))?;
-        let kern_ms = t_kern.elapsed();
+        // Queue uploads, launches and the download together and wait once. Each
+        // separate wait costs milliseconds when the CPU is busy.
+        let t0 = std::time::Instant::now();
+        let mut results = [0u32; RESULT_WORDS];
+        let dispatch = [total_threads, npt, total32];
+        let queued = self.enqueue_scan(
+            &[
+                (&self.midstate_buf, &midstate32[..]),
+                (&self.start_nonce_buf, &start_nonce[..]),
+                (&self.target_buf, &target_limbs[..]),
+                (&self.dispatch_buf, &dispatch[..]),
+            ],
+            gws,
+            &mut results,
+        );
+        // The queue still borrows the arrays above, so drain it even after an error.
+        let finished = self.pro_que.queue().finish();
+        queued?;
+        finished.map_err(|e| anyhow::anyhow!("qpow queue finish: {e}"))?;
         if std::env::var("QPOW_TIMING").is_ok() {
             eprintln!(
-                "qpow_timing(cl): upload={:?} kernel_sync={:?} threads={} npt={} gws={}",
-                up_ms, kern_ms, total_threads, npt, gws
+                "qpow_timing(cl): total={:?} threads={total_threads} npt={npt} gws={gws} hits={}",
+                t0.elapsed(),
+                results[0]
             );
         }
 
-        let t_dl = std::time::Instant::now();
-        let mut results = vec![0u32; RESULT_WORDS];
-        self.results_buf
-            .read(&mut results)
-            .enq()
-            .map_err(|e| anyhow::anyhow!("qpow results download: {e}"))?;
-        let dl_ms = t_dl.elapsed();
         let hits = results[0] as usize;
         if hits == 0 {
-            if std::env::var("QPOW_TIMING").is_ok() {
-                eprintln!(
-                    "qpow_timing(cl): download={:?} total={:?} hits=0",
-                    dl_ms,
-                    t_up.elapsed()
-                );
-            }
             return Ok(None);
         }
         let recorded = hits.min(MAX_HITS);
@@ -299,19 +288,51 @@ impl QpowOpenclMiner {
             }
         }
 
-        if std::env::var("QPOW_TIMING").is_ok() {
-            eprintln!(
-                "qpow_timing(cl): download={:?} total={:?} hits={}",
-                dl_ms,
-                t_up.elapsed(),
-                hits
-            );
-        }
         Ok(best.map(|(nonce, hash)| QpowGpuResult {
             nonce,
             hash,
             nonces_tested: total32 as u64,
         }))
+    }
+
+    /// Queues one scan without waiting for any part of it.
+    ///
+    /// The caller must finish the queue before `inputs` or `results` go away.
+    fn enqueue_scan(
+        &self,
+        inputs: &[(&Buffer<u32>, &[u32])],
+        gws: usize,
+        results: &mut [u32; RESULT_WORDS],
+    ) -> Result<()> {
+        static NO_RESULTS: [u32; RESULT_WORDS] = [0; RESULT_WORDS];
+        let reset: (&Buffer<u32>, &[u32]) = (&self.results_buf, &NO_RESULTS);
+        for &(buffer, data) in std::iter::once(&reset).chain(inputs) {
+            // SAFETY: the caller keeps `data` alive until the queue is finished.
+            unsafe { buffer.write(data).block(false).enq() }
+                .map_err(|e| anyhow::anyhow!("qpow upload: {e}"))?;
+        }
+        // `get_global_id` includes the offset, so every launch continues where
+        // the previous one ends and all of them share one result buffer.
+        let launch = LAUNCH_THREADS / self.local_size * self.local_size;
+        for offset in (0..gws).step_by(launch) {
+            // SAFETY: the kernel arguments match `qpow_mine` in the source.
+            unsafe {
+                self.kernel
+                    .cmd()
+                    .global_work_offset(offset)
+                    .global_work_size(launch.min(gws - offset))
+                    .local_work_size(self.local_size)
+                    .enq()
+            }
+            .map_err(|e| anyhow::anyhow!("qpow launch: {e}"))?;
+            self.pro_que
+                .queue()
+                .flush()
+                .map_err(|e| anyhow::anyhow!("qpow queue flush: {e}"))?;
+        }
+        // SAFETY: the caller keeps `results` alive until the queue is finished.
+        unsafe { self.results_buf.read(&mut results[..]).block(false).enq() }
+            .map_err(|e| anyhow::anyhow!("qpow results download: {e}"))
     }
 }
 
@@ -1198,6 +1219,73 @@ __kernel void qpow_test_arithmetic(__global const u64 *input,
             }
         }
         eprintln!("opencl_arithmetic: {n} cases x 14 outputs verified");
+    }
+
+    /// The RDNA path adds round constants in front of the external linear layer:
+    /// `M_E * RC_*_PRE` must give back the constants of the other paths.
+    #[test]
+    fn rdna_constants_match_the_round_constants() {
+        const P: u128 = 0xFFFF_FFFF_0000_0001;
+        const M4: [[u128; 4]; 4] = [[2, 3, 1, 1], [1, 2, 3, 1], [1, 1, 2, 3], [3, 1, 1, 2]];
+        let table = |name: &str| -> Vec<u128> {
+            let start = POSEIDON2_CL.find(name).expect("table") + name.len();
+            let body = &POSEIDON2_CL[start..];
+            let body = &body[body.find('{').expect("open")..body.find(';').expect("end")];
+            body.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter_map(|word| word.strip_suffix("UL"))
+                .map(|n| match n.strip_prefix("0x") {
+                    Some(hex) => u128::from_str_radix(hex, 16).expect("hex"),
+                    None => n.parse().expect("decimal"),
+                })
+                .collect()
+        };
+        for (rc, pre) in [
+            ("RC_INITIAL[5][12]", "RC_INITIAL_PRE[4][24]"),
+            ("RC_TERMINAL[5][12]", "RC_TERMINAL_PRE[4][24]"),
+        ] {
+            let (rc, pre) = (table(rc), table(pre));
+            assert_eq!((rc.len(), pre.len()), (60, 96));
+            for round in 0..4 {
+                let x = |j: usize| pre[24 * round + 2 * j] | pre[24 * round + 2 * j + 1] << 32;
+                for i in 0..12 {
+                    let sum: u128 = (0..12)
+                        .map(|j| M4[i % 4][j % 4] * if i / 4 == j / 4 { 2 } else { 1 } * x(j))
+                        .sum();
+                    assert_eq!(sum % P, rc[12 * (round + 1) + i], "round {round} lane {i}");
+                }
+            }
+        }
+    }
+
+    /// A scan queued as several launches must find what separate short scans find.
+    #[test]
+    #[ignore]
+    fn opencl_long_scan_matches_short_scans() {
+        const TOTAL: u64 = 4 * LAUNCH_THREADS as u64;
+        const PART: u64 = 1 << 20;
+        let mut miner = QpowOpenclMiner::new(1 << 16).expect("qpow opencl init");
+        let header: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(31));
+        // About four hits in the whole range, so they fit the result slots.
+        let mut target = [0xffu8; 64];
+        target[..3].copy_from_slice(&[0, 0, 0x03]);
+        let at = |low: u64| {
+            let mut nonce = [7u8; 64];
+            nonce[56..64].copy_from_slice(&low.to_be_bytes());
+            nonce
+        };
+        let base = 0x0123_4567_89ab_0000u64;
+        let long = miner
+            .mine_batch(&header, &at(base), &target, TOTAL)
+            .expect("long scan");
+        let short = (0..TOTAL / PART).find_map(|i| {
+            miner
+                .mine_batch(&header, &at(base + i * PART), &target, PART)
+                .expect("short scan")
+        });
+        let nonce = |r: Option<QpowGpuResult>| r.map(|r| r.nonce);
+        let (long, short) = (nonce(long), nonce(short));
+        assert!(short.is_some(), "the range should contain a hit");
+        assert_eq!(long, short);
     }
 
     const QPOW_TEST_FIRST8_CL: &str = r#"

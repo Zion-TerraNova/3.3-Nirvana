@@ -1,28 +1,32 @@
-# ZION Boost Miner / ZION Desktop 3.3.6
+# ZION Boost Miner / ZION Desktop 3.3.10
 
 Dvě edice jednoho klienta. **Boost je zdarma** a těží ZION; **VIP** přidává plné
-GPU streamy, výběr coinů a profit router. Kód je jeden — edice se liší jen
+GPU streamy, výběr coinů a profit router. Kód je jeden, edice se liší jen
 konfigurací buildu.
 
-> **Nepodepsáno (unsigned).** Balíčky v tomto vydání nemají Apple Developer ID
-> ani Windows Authenticode. macOS při prvním spuštění zobrazí Gatekeeper
-> varování („Otevřít i přesto" / pravý klik → Otevřít). Ověřujte prosím
-> `SHA256SUMS.txt` u každého vydání.
+> **Nepodepsáno (unsigned beta).** Balíčky nemají Apple Developer ID ani Windows
+> Authenticode, systém proto při prvním spuštění zobrazí varování. Ověřte si
+> `SHA256SUMS.txt` u vydání.
 
-## Co je nového proti 3.3.4
+## Co je nového proti 3.3.8 a 3.3.9
 
-- **SRBMiner sidecar pro QTU** — externí QTU stream může běžet přes SRBMiner
-  (vyšší hashrate na AMD), s automatickou migrací staré konfigurace a úklidem
-  procesů (`srb-sidecar`, `srb-config`, `srb-cleanup`).
-- **Pool payouty v peněžence** — transakční ID výplat z poolu a jasné oddělení
-  nevyplaceného zůstatku; opraven nulový zůstatek minera (chybějící coin
-  v pool API cestě).
-- **GPU telemetrie obou výrobců** — NVIDIA i AMD vedle sebe, čerstvá data hned
-  po startu, clock a MH/W.
-- **Konfigurovatelný ZION GPU work size** pro CUDA.
-- **Engine B homepage** — XMRig-style přehled, Mining Hardware panel s on/off
-  kartami, dlaždice ekosystému.
-- **Opravy UI** — overflow stream tabulky, ticker ZIONu i bez `coin` pole z API.
+- **VRSC na procesoru zase funguje.** Verus 4. 12. 2026 přešel na VerusHash 2.3
+  a starší miner od té doby dostával samé odmítnuté podíly.
+- **ZION: miner odevzdá všechny nalezené podíly.** Dřív z jednoho spuštění karty
+  vrátil jen jeden. Na RX 5600 XT + GTX 1070 Ti je to o třetinu víc podílů.
+- **Víc karet najednou.** Každá karta má vlastní frontu, rychlejší nečeká na
+  pomalejší. Karta bez volné paměti se vypne a ostatní těží dál.
+- **QTC na AMD RX 5600/5700** je vlastním kernelem o pětinu rychlejší.
+- **Pravdivá rychlost.** ZION se počítá v kH/s. Starší verze ukazovaly
+  mnohonásobně víc, vaše karta tedy nezpomalila.
+- **Automatické aktualizace edice Boost** fungují. Verze 3.3.7 až 3.3.9 novou
+  verzi samy nenašly.
+- **Spustí se na čistém počítači.** Windows nepotřebují Visual C++
+  Redistributable, Linux má přibalený `libOpenCL` a stačí mu glibc 2.35, build
+  s CUDA nespadne na PC bez karty NVIDIA.
+- **Roztříštěná peněženka.** Když platba potřebuje víc vstupů, než se vejde do
+  jedné transakce, klient to řekne a poradí místo „insufficient funds“.
+- **Terminálový miner** je součástí vydání jako `zion-miner-3.3.10-…`.
 
 ## Edice
 
@@ -58,7 +62,7 @@ plán → start. Bez terminálu a bez env proměnných.
 
 - macOS 12+ (Apple Silicon i Intel — balíček musí odpovídat archu)
 - Windows 10+ x64
-- Linux glibc 2.31+ x64 (AppImage/deb)
+- Linux x64 s glibc 2.35+ (Ubuntu 22.04, Debian 12 a novější)
 - GPU: Metal (macOS), OpenCL nebo CUDA (Windows/Linux); CPU fallback funguje
   všude, ale je řádově pomalejší
 
@@ -77,6 +81,7 @@ balíčku hlásí build id, které odpovídá `BUILD-INFO.txt`.
 ## Známá omezení
 
 - Balíčky jsou **nepodepsané** (certy v procesu) — viz varování výše.
+- Nepodepsaný klient na macOS se sám neaktualizuje, novou verzi stáhněte ručně.
 - macOS balíček je vázaný na arch: arm64 build neběží na Intelu a naopak.
 - VIP edice se distribuuje licence-gated feedem, ne z GitHubu.
 - Telemetrie: klient neposílá žádná data bez souhlasu; server-side se počítají

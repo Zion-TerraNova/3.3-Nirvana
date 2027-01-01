@@ -18,6 +18,47 @@ pub struct BlockTemplate {
     pub raw: Value,
 }
 
+/// The L2 operator's identity on a chain that supports HTLCs. Always derived
+/// server-side from the adapter's own key — never taken from a request.
+#[derive(Clone, Debug)]
+pub struct HtlcOperator {
+    /// Address that funds target locks and receives claimed source locks.
+    pub address: Address,
+    /// Ed25519 key of the native ZION L1 HTLC script (`None` elsewhere).
+    pub pubkey: Option<[u8; 32]>,
+    /// HTLC contract the user has to lock into (`None` for script chains).
+    pub contract: Option<String>,
+}
+
+/// What a user's source lock must look like before the operator locks anything.
+#[derive(Clone, Debug)]
+pub struct SourceLockExpectation {
+    pub hashlock: Hash,
+    /// Server-side asset definition (decimals are not client input).
+    pub asset: Asset,
+    /// Minimum locked amount in `asset` base units.
+    pub min_amount: Amount,
+    /// The lock must not be refundable before this UNIX time.
+    pub min_expires_at: u64,
+    pub min_confirmations: u64,
+    /// User's refund key (ZION L1 script).
+    pub refund_pubkey: Option<[u8; 32]>,
+    /// Lock transaction id (ZION L1; EVM looks the lock up by hashlock).
+    pub lock_tx_id: Option<String>,
+    /// Timeout committed in the ZION L1 script, as stated by the user.
+    pub expires_at: Option<u64>,
+}
+
+/// A source lock as read from the chain.
+#[derive(Clone, Debug)]
+pub struct VerifiedSourceLock {
+    pub lock_tx_id: String,
+    pub amount: Amount,
+    pub expires_at: u64,
+    /// Address that gets the funds back after `expires_at`.
+    pub sender: String,
+}
+
 /// Abstract interface every supported chain must implement.
 ///
 /// This is the single integration point for bridges, swaps, DEX, and wallets.
@@ -40,6 +81,39 @@ pub trait ChainAdapter: Send + Sync {
     /// this once they can scan for multi-address deposits.
     async fn watch_addresses(&self, _addresses: &[Address]) -> MultichainResult<Vec<DepositEvent>> {
         Ok(Vec::new())
+    }
+
+    /// Whether `execute_outbound` with `TransferDirection::Htlc` builds a real
+    /// hash time-lock. An adapter that answers `false` must never receive an
+    /// HTLC transfer: it would treat it as a plain payment.
+    fn supports_htlc(&self) -> bool {
+        false
+    }
+
+    /// Whether `asset` itself can be hash time-locked here. Checked before an
+    /// order exists: a lock that cannot be built must never be attempted.
+    fn supports_htlc_asset(&self, asset: &Asset) -> bool {
+        self.supports_htlc() && asset.id.contract.is_none()
+    }
+
+    /// The operator's address/key used for HTLCs on this chain.
+    fn htlc_operator(&self) -> MultichainResult<HtlcOperator> {
+        Err(MultichainError::Unsupported(format!(
+            "HTLC not supported on {}",
+            self.name()
+        )))
+    }
+
+    /// Read a user's source lock from the chain and check it against
+    /// `expected`. Any doubt is an error — the caller locks funds on `Ok`.
+    async fn verify_source_lock(
+        &self,
+        _expected: &SourceLockExpectation,
+    ) -> MultichainResult<VerifiedSourceLock> {
+        Err(MultichainError::Unsupported(format!(
+            "source lock verification not supported on {}",
+            self.name()
+        )))
     }
 
     /// Execute an outbound transfer (mint, release, or refund) on this chain.

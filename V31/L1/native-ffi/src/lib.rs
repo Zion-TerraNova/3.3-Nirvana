@@ -19,7 +19,7 @@
 //! | `native-kheavyhash`    | kHeavyHash      | KAS             |
 //! | `native-blake3-algo`   | Blake3          | ALPH, DCR       |
 //! | `native-cosmic-harmony`| Cosmic Harmony v3 | ZION          |
-//! | `native-verushash`     | VerusHash v2.2  | VRSC            |
+//! | `native-verushash`     | VerusHash v2.3  | VRSC            |
 //! | `native-randomx`       | RandomX         | XMR, ZEPH       |
 //! | `native-all`           | All of the above| —               |
 //!
@@ -1288,7 +1288,7 @@ pub mod cosmic_harmony {
 }
 
 // ---------------------------------------------------------------------------
-// VerusHash v2.2  (VRSC)
+// VerusHash v2.3  (VRSC)
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "native-verushash")]
@@ -1304,14 +1304,14 @@ pub mod verushash {
     use super::safety::{self, FfiError};
 
     unsafe extern "C" {
-        /// Build the precomputed tables for VerusHash v2.2.
+        /// Build the precomputed tables for VerusHash v2.3.
         ///
         /// # Safety
         /// May allocate; thread-safety is provided externally via the
         /// `Once` in this module.
         pub fn verushash_init();
 
-        /// Compute VerusHash v2.2 of `(header, nonce)` into 32 bytes.
+        /// Compute VerusHash v2.3 of `(header, nonce)` into 32 bytes.
         ///
         /// # Safety
         /// - `header` must be valid for `header_len` readable bytes.
@@ -1319,11 +1319,11 @@ pub mod verushash {
         /// - `verushash_init` must have completed at least once.
         pub fn verushash_hash(header: *const u8, header_len: usize, nonce: u64, output: *mut u8);
 
-        /// Compute VerusHash v2.2 of a complete header (no nonce appended).
+        /// Compute VerusHash v2.3 of a complete header (no nonce appended).
         /// The caller must embed the nonce in the header before calling.
         pub fn verushash_hash_raw(header: *const u8, header_len: usize, output: *mut u8);
 
-        /// Verify VerusHash v2.2 against 32-byte target.
+        /// Verify VerusHash v2.3 against 32-byte target.
         ///
         /// # Safety
         /// Same as [`verushash_hash`]. Returns `1`/`0`; other values are ABI

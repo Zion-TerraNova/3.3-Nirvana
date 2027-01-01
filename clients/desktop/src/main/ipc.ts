@@ -20,6 +20,7 @@ import {
   buildAndSignHybridConsolidation,
   isQzionAddress,
   maxHybridTxInputs,
+  maxTxInputs,
   transactionToRpcPayload,
   walletFromSecretAuto,
 } from '@zion/sdk';
@@ -30,6 +31,7 @@ import type { GpuDevice, HardwareProfile } from '../mining/gpu-probe';
 import { formatHashrate, acceptRate, type MinerSnapshot } from '../mining/stats';
 import { planNeedMib, gpuHealth } from '../mining/vram';
 import { WalletVault } from '../wallet/vault';
+import { describeSendError } from '../wallet/send-error';
 import { ZisLoginCoordinator } from '../wallet/zis-login';
 import { ZisSessionStore, sessionCookieHeader } from '../wallet/session';
 import {
@@ -712,10 +714,12 @@ export function buildRouter(ctx: RouterContext): Record<string, Handler> {
         secretWallet?.wipe();
         return { sent: false, txId: null, error: `peněženka: ${String(error)}` };
       }
+      let utxos: DesktopSpendableUtxo[] = [];
       try {
         const fetched = await fetchSpendableUtxos(ctx, record.address);
         if (!fetched.ok) return { sent: false, txId: null, error: fetched.error };
-        if (fetched.utxos.length === 0) {
+        utxos = fetched.utxos;
+        if (utxos.length === 0) {
           return { sent: false, txId: null, error: 'no spendable UTXOs for this wallet' };
         }
         const amountFlowers = BigInt(Math.round(amount * 1_000_000));
@@ -743,7 +747,9 @@ export function buildRouter(ctx: RouterContext): Record<string, Handler> {
         }
         return { sent: true, txId: submitted.txId };
       } catch (error) {
-        return { sent: false, txId: null, error: `send failed: ${String(error)}` };
+        const memoBytes = Buffer.byteLength(memo?.trim() ?? '', 'utf8');
+        const maxInputs = secretWallet ? maxHybridTxInputs(2, memoBytes) : maxTxInputs(2, memoBytes);
+        return { sent: false, txId: null, error: describeSendError(error, utxos, maxInputs) };
       } finally {
         secretWallet?.wipe();
       }

@@ -106,6 +106,10 @@ impl SwapPreimage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SwapState {
+    /// Hashlock reserved BEFORE the lock broadcast. A record that stays here
+    /// means the outcome of the broadcast is unknown (or it failed on an
+    /// order lock) — it is never re-sent; the operator reconciles on-chain.
+    Locking,
     /// LOCK TX seen, waiting for counterparty to act.
     Pending,
     /// Refund broadcast claimed before send (1.B2): the record is marked
@@ -129,6 +133,7 @@ pub enum SwapState {
 impl std::fmt::Display for SwapState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Locking => write!(f, "locking"),
             Self::Pending => write!(f, "pending"),
             Self::Refunding => write!(f, "refunding"),
             Self::Claiming => write!(f, "claiming"),
@@ -163,6 +168,13 @@ pub struct HtlcRecord {
     pub lock_block_height: u64,
     /// UNIX timestamp (secs) after which a refund may be issued.
     pub expires_at: i64,
+    /// Chain the operator-side lock lives on; claim/refund must use it.
+    /// `"external"` = not driven by this coordinator, `None` = legacy record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_chain: Option<String>,
+    /// DEX swap order that owns this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
     /// Counterparty chain identifier (e.g. `"btc"`, `"eth"`, `"base"`).
     pub counterparty_chain: String,
     /// Counterparty address.
@@ -324,6 +336,40 @@ impl SwapMemo {
 }
 
 // ---------------------------------------------------------------------------
+// Order locks
+// ---------------------------------------------------------------------------
+
+/// Marker for a lock whose chain this coordinator does not drive.
+const EXTERNAL_LOCK_CHAIN: &str = "external";
+
+/// A source lock that was verified on-chain, stored with the target lock.
+#[derive(Debug, Clone)]
+pub struct SourceLockDetails {
+    pub chain: ChainId,
+    pub address: String,
+    pub lock_tx_id: String,
+    pub amount: u64,
+    pub expires_at: i64,
+    pub refund_pubkey: Option<[u8; 32]>,
+    pub claimant_pubkey: Option<[u8; 32]>,
+}
+
+/// A target lock made on behalf of a DEX swap order.
+#[derive(Debug, Clone)]
+pub struct OrderLock {
+    pub order_id: String,
+    pub source: SourceLockDetails,
+}
+
+/// Result of a broadcast (or adopted) lock.
+#[derive(Debug, Clone)]
+pub struct LockOutcome {
+    pub lock_tx_id: String,
+    /// At least one confirmation seen.
+    pub confirmed: bool,
+}
+
+// ---------------------------------------------------------------------------
 // HTLC coordinator
 // ---------------------------------------------------------------------------
 
@@ -336,6 +382,8 @@ pub struct HtlcSwap {
     records: Arc<Mutex<HashMap<String, HtlcRecord>>>,
     adapters: Arc<ChainAdapterRegistry>,
     db: Option<Arc<Mutex<Db>>>,
+    /// Tests only: synthesize tx hashes for chains without an adapter.
+    offline: bool,
 }
 
 impl HtlcSwap {
@@ -345,6 +393,7 @@ impl HtlcSwap {
             records: Arc::new(Mutex::new(HashMap::new())),
             adapters,
             db: None,
+            offline: false,
         }
     }
 
@@ -354,21 +403,60 @@ impl HtlcSwap {
             records: Arc::new(Mutex::new(HashMap::new())),
             adapters,
             db: Some(db),
+            offline: false,
         }
     }
 
     /// Create a coordinator with no adapters (for unit tests of pure logic).
+    /// This is the only mode that makes up transaction hashes.
     pub fn new_offline() -> Self {
         Self {
             records: Arc::new(Mutex::new(HashMap::new())),
             adapters: Arc::new(ChainAdapterRegistry::new()),
             db: None,
+            offline: true,
         }
     }
 
     /// Set the database after construction.
     pub fn set_db(&mut self, db: Arc<Mutex<Db>>) {
         self.db = Some(db);
+    }
+
+    /// The adapter that may carry an HTLC transfer on `chain`. `Ok(None)` is
+    /// only possible offline; everywhere else a missing or HTLC-less adapter
+    /// is an error, so nothing is ever marked settled without a transaction.
+    fn htlc_adapter(
+        &self,
+        chain: ChainId,
+    ) -> MultichainResult<Option<&dyn crate::chain::ChainAdapter>> {
+        match self.adapters.get(chain) {
+            Some(adapter) if adapter.supports_htlc() => Ok(Some(adapter)),
+            Some(_) => Err(MultichainError::Unsupported(format!(
+                "HTLC not supported on {}",
+                chain.as_str()
+            ))),
+            None if self.offline => Ok(None),
+            None => Err(MultichainError::AdapterNotFound(chain.as_str().to_string())),
+        }
+    }
+
+    /// Reject a claim/refund aimed at another chain than the one locked on.
+    fn check_lock_chain(recorded: Option<&str>, requested: ChainId) -> MultichainResult<()> {
+        match recorded {
+            Some(chain) if chain != requested.as_str() => Err(MultichainError::Validation(
+                format!("HTLC is locked on {chain}, not {}", requested.as_str()),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Persist and report failure — used where proceeding unsaved is unsafe.
+    async fn persist_strict(&self, record: &HtlcRecord) -> MultichainResult<()> {
+        if let Some(db) = &self.db {
+            db.lock().await.save_htlc(record)?;
+        }
+        Ok(())
     }
 
     /// Persist a record to the DB if configured.
@@ -430,9 +518,38 @@ impl HtlcSwap {
 
     /// Initiate an HTLC by locking funds on the source chain.
     ///
-    /// Records the HTLC and calls `execute_outbound` on the source chain
-    /// adapter to lock the funds.
+    /// Reserves the hashlock, then calls `execute_outbound` on the source chain
+    /// adapter. Errors while the lock is still unconfirmed; calling again
+    /// adopts the broadcast lock. A failed broadcast releases the reservation.
     pub async fn initiate(&self, transfer: &mut Transfer) -> MultichainResult<Hash> {
+        let outcome = self.lock(transfer, None).await?;
+        if !outcome.confirmed {
+            return Err(MultichainError::Validation(format!(
+                "HTLC lock {} broadcast, awaiting confirmation",
+                outcome.lock_tx_id
+            )));
+        }
+        transfer
+            .hashlock
+            .ok_or_else(|| MultichainError::Validation("HTLC requires hashlock".to_string()))
+    }
+
+    /// Lock the target side of a DEX swap order, at most once per hashlock.
+    /// If the broadcast fails the record stays `Locking`: the send may have
+    /// gone out, so it is never repeated automatically.
+    pub async fn lock_for_order(
+        &self,
+        transfer: &mut Transfer,
+        order: OrderLock,
+    ) -> MultichainResult<LockOutcome> {
+        self.lock(transfer, Some(order)).await
+    }
+
+    async fn lock(
+        &self,
+        transfer: &mut Transfer,
+        order: Option<OrderLock>,
+    ) -> MultichainResult<LockOutcome> {
         if transfer.direction != TransferDirection::Htlc {
             return Err(MultichainError::Unsupported(
                 "HTLC initiate called on non-HTLC transfer".to_string(),
@@ -452,38 +569,6 @@ impl HtlcSwap {
             )));
         }
 
-        let hash_hex = hashlock.to_hex();
-
-        // Idempotent resume: a record for this hashlock already exists when a
-        // previous `initiate` broadcast but crashed (or returned an
-        // awaiting-confirmation error) before the caller recorded the result.
-        // Adopt the on-chain lock instead of broadcasting a duplicate.
-        let existing_lock = {
-            let records = self.records.lock().await;
-            records.get(&hash_hex).and_then(|r| {
-                (!r.lock_tx_id.is_empty() && r.lock_tx_id != Hash::default().to_hex())
-                    .then(|| r.lock_tx_id.clone())
-            })
-        };
-        if let Some(lock_tx_id) = existing_lock {
-            let tx = Hash::from_hex(&lock_tx_id).unwrap_or_default();
-            if let Some(adapter) = self.adapters.get(transfer.source.address.chain) {
-                if adapter.confirmations(&tx).await.unwrap_or(0) >= 1 {
-                    transfer.lock_tx_id = Some(lock_tx_id);
-                    transfer.status = TransferStatus::Executing;
-                    return Ok(hashlock);
-                }
-                return Err(MultichainError::Validation(format!(
-                    "HTLC lock {lock_tx_id} broadcast, awaiting confirmation"
-                )));
-            }
-            // Offline mode: adopt without a confirmation check.
-            transfer.lock_tx_id = Some(lock_tx_id);
-            transfer.status = TransferStatus::Executing;
-            return Ok(hashlock);
-        }
-
-        // Execute the lock on the source chain via adapter.
         let source_chain = transfer.source.address.chain;
         if source_chain == ChainId::ZionL1 {
             if transfer.source_pubkey.is_none() {
@@ -497,65 +582,125 @@ impl HtlcSwap {
                 ));
             }
         }
-        let (lock_tx, live_adapter) = if let Some(adapter) = self.adapters.get(source_chain) {
-            (adapter.execute_outbound(transfer).await?, Some(adapter))
-        } else {
-            // Offline mode (tests): synthesize a fake tx hash.
-            (
-                Hash::new(Sha256::digest(format!("lock:{hash_hex}").as_bytes()).into()),
-                None,
-            )
-        };
+        // Resolve the adapter before anything is recorded.
+        let adapter = self.htlc_adapter(source_chain)?;
 
-        transfer.lock_tx_id = Some(lock_tx.to_hex());
+        let hash_hex = hashlock.to_hex();
+        let amount = transfer.source.amount.0 as u64;
+        let counterparty_addr = transfer.target.address.to_string();
 
-        let record = HtlcRecord {
+        // Check and reserve under one lock: concurrent calls broadcast once.
+        let existing = self.find_record(&hash_hex).await?;
+        let mut records = self.records.lock().await;
+        if let Some(record) = records.get(&hash_hex).cloned().or(existing) {
+            drop(records);
+            if record.lock_tx_id.is_empty() {
+                return Err(MultichainError::Validation(format!(
+                    "HTLC {hash_hex} lock is in flight or was interrupted — reconcile on-chain"
+                )));
+            }
+            if record.amount != amount
+                || record.counterparty_addr != counterparty_addr
+                || record.order_id.as_deref() != order.as_ref().map(|o| o.order_id.as_str())
+            {
+                return Err(MultichainError::Validation(format!(
+                    "HTLC {hash_hex} already exists with different parameters"
+                )));
+            }
+            Self::check_lock_chain(record.lock_chain.as_deref(), source_chain)?;
+            // Idempotent resume: adopt the lock instead of broadcasting again.
+            let confirmed = match adapter {
+                Some(adapter) => {
+                    let tx = Hash::from_hex(&record.lock_tx_id).unwrap_or_default();
+                    adapter.confirmations(&tx).await.unwrap_or(0) >= 1
+                }
+                None => true,
+            };
+            transfer.lock_tx_id = Some(record.lock_tx_id.clone());
+            transfer.status = TransferStatus::Executing;
+            return Ok(LockOutcome {
+                lock_tx_id: record.lock_tx_id,
+                confirmed,
+            });
+        }
+
+        let source = order.as_ref().map(|o| &o.source);
+        let mut record = HtlcRecord {
             hash_hex: hash_hex.clone(),
             locker_address: transfer.source.address.to_string(),
-            amount: transfer.source.amount.0 as u64,
-            lock_tx_id: lock_tx.to_hex(),
+            amount,
+            lock_tx_id: String::new(),
             lock_block_height: 0,
             expires_at: timelock as i64,
+            lock_chain: Some(source_chain.as_str().to_string()),
+            order_id: order.as_ref().map(|o| o.order_id.clone()),
             counterparty_chain: transfer.target.address.chain.as_str().to_string(),
-            counterparty_addr: transfer.target.address.to_string(),
+            counterparty_addr,
             refund_pubkey: transfer.source_pubkey,
             claimant_pubkey: transfer.target_pubkey,
-            source_chain: None,
-            source_address: None,
-            source_lock_tx_id: None,
-            source_amount: 0,
-            source_confirmed: false,
-            source_expires_at: 0,
-            source_refund_pubkey: None,
-            source_claimant_pubkey: None,
-            state: SwapState::Pending,
+            source_chain: source.map(|s| s.chain.as_str().to_string()),
+            source_address: source.map(|s| s.address.clone()),
+            source_lock_tx_id: source.map(|s| s.lock_tx_id.clone()),
+            source_amount: source.map_or(0, |s| s.amount),
+            // Only `lock_for_order` passes a source, after on-chain verification.
+            source_confirmed: source.is_some(),
+            source_expires_at: source.map_or(0, |s| s.expires_at),
+            source_refund_pubkey: source.and_then(|s| s.refund_pubkey),
+            source_claimant_pubkey: source.and_then(|s| s.claimant_pubkey),
+            state: SwapState::Locking,
             release_tx_id: None,
             release_recipient: None,
             preimage_hex: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
+        records.insert(hash_hex.clone(), record.clone());
+        drop(records);
+        if let Err(e) = self.persist_strict(&record).await {
+            self.records.lock().await.remove(&hash_hex);
+            return Err(e);
+        }
 
+        // Execute the lock on the source chain via adapter.
+        let broadcast = match adapter {
+            Some(adapter) => adapter.execute_outbound(transfer).await,
+            // Offline mode (tests): synthesize a fake tx hash.
+            None => Ok(Hash::new(
+                Sha256::digest(format!("lock:{hash_hex}").as_bytes()).into(),
+            )),
+        };
+        let lock_tx = match broadcast {
+            Ok(tx) => tx,
+            Err(e) => {
+                if order.is_none() {
+                    self.records.lock().await.remove(&hash_hex);
+                    if let Some(db) = &self.db {
+                        db.lock().await.delete_htlc(&hash_hex)?;
+                    }
+                }
+                return Err(e);
+            }
+        };
+
+        transfer.lock_tx_id = Some(lock_tx.to_hex());
+        transfer.status = TransferStatus::Executing;
+        record.lock_tx_id = lock_tx.to_hex();
+        record.state = SwapState::Pending;
+        record.updated_at = Utc::now();
         self.records
             .lock()
             .await
             .insert(hash_hex.clone(), record.clone());
         self.persist(&record).await;
-        transfer.status = TransferStatus::Executing;
 
-        // Persist BEFORE the confirmation check: if the tx is still
-        // unconfirmed, the record lets the next `initiate` adopt this lock
-        // (entry check above) instead of broadcasting a duplicate.
-        if let Some(adapter) = live_adapter {
-            let confirmed = adapter.confirmations(&lock_tx).await.unwrap_or(0) >= 1;
-            if !confirmed {
-                return Err(MultichainError::Validation(format!(
-                    "HTLC lock {} broadcast, awaiting confirmation",
-                    lock_tx.to_hex()
-                )));
-            }
-        }
-        Ok(hashlock)
+        let confirmed = match adapter {
+            Some(adapter) => adapter.confirmations(&lock_tx).await.unwrap_or(0) >= 1,
+            None => true,
+        };
+        Ok(LockOutcome {
+            lock_tx_id: record.lock_tx_id,
+            confirmed,
+        })
     }
 
     /// Register a swap record whose operator-side lock lives on a chain this
@@ -597,6 +742,8 @@ impl HtlcSwap {
             lock_tx_id: lock_tx_id.to_string(),
             lock_block_height: 0,
             expires_at,
+            lock_chain: Some(EXTERNAL_LOCK_CHAIN.to_string()),
+            order_id: None,
             counterparty_chain: counterparty_chain.to_string(),
             counterparty_addr: counterparty_addr.to_string(),
             refund_pubkey,
@@ -700,7 +847,24 @@ impl HtlcSwap {
             .ok_or_else(|| MultichainError::TransferNotFound(hash_hex.clone()))?;
 
         // 3. Guard: already settled or a settle broadcast already in flight?
-        if record.is_terminal() {
+        // On an order the user claims the target themselves, on-chain; going
+        // through the coordinator would use up the record the operator needs
+        // to claim the source.
+        if !is_source && record.order_id.is_some() {
+            return Err(MultichainError::Validation(
+                "claim the target lock of a swap order on-chain".to_string(),
+            ));
+        }
+        if record.state == SwapState::Locking {
+            return Err(MultichainError::Validation(
+                "HTLC target lock is not broadcast yet".to_string(),
+            ));
+        }
+        // The two legs of an order are separate locks: having refunded the
+        // target must not stop the operator from claiming the source.
+        let refunded_order_source =
+            is_source && record.order_id.is_some() && record.state == SwapState::Refunded;
+        if record.is_terminal() && !refunded_order_source {
             return Err(MultichainError::Validation(format!(
                 "HTLC already settled: {}",
                 record.state
@@ -762,6 +926,16 @@ impl HtlcSwap {
         // address. If no claimant_pubkey is set, the claim is allowed (legacy
         // mode) but logged.
         let target_chain = transfer.target.address.chain;
+        Self::check_lock_chain(
+            if is_source {
+                record.source_chain.as_deref()
+            } else {
+                record.lock_chain.as_deref()
+            },
+            target_chain,
+        )?;
+        // Resolved before the Claiming marker so a config error parks nothing.
+        let adapter = self.htlc_adapter(target_chain)?;
         if let Some(ref expected_pk) = claimant_pubkey {
             match target_chain.family() {
                 zion_l1_types::ChainFamily::Zion => {
@@ -826,7 +1000,7 @@ impl HtlcSwap {
         transfer.lock_tx_id = Some(lock_tx_id);
         transfer.source_pubkey = refund_pubkey;
         transfer.target_pubkey = claimant_pubkey;
-        let release_tx = if let Some(adapter) = self.adapters.get(target_chain) {
+        let release_tx = if let Some(adapter) = adapter {
             match adapter.execute_outbound(transfer).await {
                 Ok(h) => h,
                 Err(e) => {
@@ -973,6 +1147,11 @@ impl HtlcSwap {
                 "HTLC refund already in flight — reconcile on-chain before retry".to_string(),
             ));
         }
+        if record.state == SwapState::Locking {
+            return Err(MultichainError::Validation(
+                "HTLC lock is not broadcast yet — nothing to refund".to_string(),
+            ));
+        }
         if record.state == SwapState::Claiming {
             // A claim release is already in flight — a valid preimage was
             // revealed, so a refund must not race it. Wait for the claim
@@ -981,6 +1160,10 @@ impl HtlcSwap {
                 "HTLC claim release in flight — cannot refund while settlement pending".to_string(),
             ));
         }
+
+        let source_chain = transfer.source.address.chain;
+        Self::check_lock_chain(record.lock_chain.as_deref(), source_chain)?;
+        let adapter = self.htlc_adapter(source_chain)?;
 
         // Claim-before-send (1.B2): persist the Refunding marker BEFORE the
         // ambiguous outbound adapter call. A crash between send and the
@@ -1001,8 +1184,7 @@ impl HtlcSwap {
         transfer.lock_tx_id = Some(record.lock_tx_id.clone());
         transfer.source_pubkey = record.refund_pubkey;
         transfer.target_pubkey = record.claimant_pubkey;
-        let source_chain = transfer.source.address.chain;
-        let release_tx = if let Some(adapter) = self.adapters.get(source_chain) {
+        let release_tx = if let Some(adapter) = adapter {
             match adapter.execute_outbound(transfer).await {
                 Ok(h) => h,
                 Err(e) => {
@@ -1031,6 +1213,26 @@ impl HtlcSwap {
     }
 
     // ── Query helpers ───────────────────────────────────────────────────
+
+    #[cfg(test)]
+    pub(crate) async fn replace_record_for_test(&self, record: HtlcRecord) {
+        self.records
+            .lock()
+            .await
+            .insert(record.hash_hex.clone(), record);
+    }
+
+    /// Memory first, then the database — another coordinator over the same DB
+    /// (the WARP BTC one) may have written the record.
+    pub async fn find_record(&self, hash_hex: &str) -> MultichainResult<Option<HtlcRecord>> {
+        if let Some(record) = self.get_record(hash_hex).await {
+            return Ok(Some(record));
+        }
+        match &self.db {
+            Some(db) => db.lock().await.load_htlc(hash_hex),
+            None => Ok(None),
+        }
+    }
 
     /// Look up an HTLC record by hash.
     pub async fn get_record(&self, hash_hex: &str) -> Option<HtlcRecord> {
@@ -1215,8 +1417,8 @@ mod tests {
     fn htlc_transfer_with_timelock(secret: [u8; 32], timelock: u64) -> Transfer {
         let hashlock = hash_sha256(&secret);
         let source = TransferEndpoint {
-            address: Address::new(ChainId::Bitcoin, vec![0u8; 20], "bc1qtest").unwrap(),
-            asset: Asset::native(ChainId::Bitcoin, "BTC", 8, "Bitcoin"),
+            address: Address::new(ChainId::Ethereum, vec![0u8; 20], "0xbeef").unwrap(),
+            asset: Asset::native(ChainId::Ethereum, "ETH", 18, "Ether"),
             amount: Amount::new(1000),
         };
         let target = TransferEndpoint {
@@ -1228,6 +1430,59 @@ mod tests {
         t.hashlock = Some(hashlock);
         t.timelock = Some(timelock);
         t
+    }
+
+    fn offline_with_db(db: Arc<Mutex<Db>>) -> HtlcSwap {
+        let mut swap = HtlcSwap::new_offline();
+        swap.set_db(db);
+        swap
+    }
+
+    #[tokio::test]
+    async fn production_coordinator_without_adapter_sends_and_marks_nothing() {
+        let swap = HtlcSwap::new(Arc::new(ChainAdapterRegistry::new()));
+        let mut transfer = htlc_transfer([0x11; 32]);
+        let err = swap.initiate(&mut transfer).await;
+        assert!(matches!(err, Err(MultichainError::AdapterNotFound(_))));
+        assert!(transfer.lock_tx_id.is_none());
+        let hash_hex = hash_sha256(&[0x11; 32]).to_hex();
+        assert!(swap.get_record(&hash_hex).await.is_none());
+
+        // A record that already exists must not be settled without a chain.
+        swap.records.lock().await.clear();
+        let offline = HtlcSwap::new_offline();
+        offline.initiate(&mut transfer).await.unwrap();
+        let mut record = offline.get_record(&hash_hex).await.unwrap();
+        record.expires_at = 0;
+        swap.records.lock().await.insert(hash_hex.clone(), record);
+        let mut refund = htlc_transfer_with_timelock([0x11; 32], 0);
+        assert!(swap.refund(&mut refund).await.is_err());
+        assert_eq!(
+            swap.get_record(&hash_hex).await.unwrap().state,
+            SwapState::Pending
+        );
+    }
+
+    #[tokio::test]
+    async fn refund_on_another_chain_is_rejected() {
+        let swap = HtlcSwap::new_offline();
+        let mut transfer = htlc_transfer([0x12; 32]);
+        swap.initiate(&mut transfer).await.unwrap();
+        let hash_hex = hash_sha256(&[0x12; 32]).to_hex();
+        swap.records
+            .lock()
+            .await
+            .get_mut(&hash_hex)
+            .unwrap()
+            .expires_at = 0;
+
+        let mut refund = htlc_transfer_with_timelock([0x12; 32], 0);
+        refund.source.address = Address::new(ChainId::Bitcoin, vec![], "bc1qx").unwrap();
+        assert!(swap.refund(&mut refund).await.is_err());
+        assert_eq!(
+            swap.get_record(&hash_hex).await.unwrap().state,
+            SwapState::Pending
+        );
     }
 
     #[tokio::test]
@@ -1356,8 +1611,8 @@ mod tests {
         let secret = [42u8; 32];
         // Claimant pubkey is enforced only for ZION L1 targets.
         let source = TransferEndpoint {
-            address: Address::new(ChainId::Bitcoin, vec![0u8; 20], "bc1qtest").unwrap(),
-            asset: Asset::native(ChainId::Bitcoin, "BTC", 8, "Bitcoin"),
+            address: Address::new(ChainId::ZionL1, vec![], "zion1operator").unwrap(),
+            asset: Asset::native(ChainId::ZionL1, "ZION", 6, "ZION"),
             amount: Amount::new(1000),
         };
         let target = TransferEndpoint {
@@ -1368,6 +1623,8 @@ mod tests {
         let mut transfer = Transfer::new("htlc-claimant", TransferDirection::Htlc, source, target);
         transfer.hashlock = Some(hash_sha256(&secret));
         transfer.timelock = Some(4_077_782_400);
+        transfer.source_pubkey = Some([1u8; 32]);
+        transfer.target_pubkey = Some([2u8; 32]);
         let swap = HtlcSwap::new_offline();
 
         swap.initiate(&mut transfer).await.unwrap();
@@ -1514,7 +1771,7 @@ mod tests {
         let hash = preimage.hash();
         let secret = preimage.0;
 
-        let swap = HtlcSwap::with_db(Arc::new(ChainAdapterRegistry::new()), db.clone());
+        let swap = offline_with_db(db.clone());
         let mut transfer = htlc_transfer(secret);
         swap.initiate(&mut transfer).await.unwrap();
         {
@@ -1528,7 +1785,7 @@ mod tests {
         swap.persist(&parked).await;
 
         // "Restart": a fresh swap over the same DB still refuses to re-fire.
-        let swap2 = HtlcSwap::with_db(Arc::new(ChainAdapterRegistry::new()), db);
+        let swap2 = offline_with_db(db);
         swap2.load_from_db().await.unwrap();
         assert_eq!(
             swap2.get_record(&hash.to_hex()).await.unwrap().state,
@@ -1769,7 +2026,7 @@ mod tests {
 
         // First coordinator creates a record.
         {
-            let swap = HtlcSwap::with_db(Arc::new(ChainAdapterRegistry::new()), db.clone());
+            let swap = offline_with_db(db.clone());
             let mut transfer = htlc_transfer_with_timelock(secret, 4_077_782_400);
             swap.initiate(&mut transfer).await.unwrap();
 
@@ -1790,7 +2047,7 @@ mod tests {
 
         // Second coordinator loads the same DB.
         {
-            let swap = HtlcSwap::with_db(Arc::new(ChainAdapterRegistry::new()), db.clone());
+            let swap = offline_with_db(db.clone());
             swap.load_from_db().await.unwrap();
             let record = swap.get_record(&hash.to_hex()).await.unwrap();
             assert_eq!(record.state, SwapState::Claimed);
@@ -1810,7 +2067,7 @@ mod tests {
         let hash = preimage.hash();
         let secret = preimage.0;
 
-        let swap = HtlcSwap::with_db(Arc::new(ChainAdapterRegistry::new()), db);
+        let swap = offline_with_db(db);
         let mut transfer = htlc_transfer_with_timelock(secret, 4_077_782_400);
         swap.initiate(&mut transfer).await.unwrap();
 

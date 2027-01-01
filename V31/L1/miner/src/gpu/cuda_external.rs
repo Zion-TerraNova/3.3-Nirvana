@@ -283,8 +283,7 @@ pub struct CudaExternalMiner {
 
 impl CudaExternalMiner {
     pub fn new(algorithm: &str, work_size: usize) -> Result<Self> {
-        let dev =
-            CudaDevice::new(0).map_err(|e| anyhow::anyhow!("CUDA device init failed: {e}"))?;
+        let dev = crate::gpu::open_cuda_device(0)?;
         Self::new_with_device(algorithm, work_size, dev)
     }
 

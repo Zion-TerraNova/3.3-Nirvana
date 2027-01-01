@@ -7,7 +7,8 @@
     ".": "./src/index.ts",
     "./downloads": "./src/downloads.ts",
     "./desktop-bridge": "./src/desktop-bridge.ts",
-    "./http": "./src/http.ts"
+    "./http": "./src/http.ts",
+    "./agent-lab": "./src/agent-lab.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

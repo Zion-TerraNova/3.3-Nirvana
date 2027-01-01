@@ -1,6 +1,6 @@
 {
   "name": "zion-desktop",
-  "version": "3.3.9",
+  "version": "3.3.10",
   "description": "ZION Desktop — jeden Electron klient, edice VIP + Public (build flag).",
   "homepage": "https://zionterranova.com",
   "license": "MIT",

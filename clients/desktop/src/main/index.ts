@@ -43,6 +43,7 @@ import {
 import { buildBridgeState } from './engine-bridge';
 import { classifyNavigation, engineHomeUrl, resolveEngineOrigin } from './engine-window-policy';
 import type { DesktopTheme } from '@zion/desktop-bridge';
+import { updaterChannel } from '../update/flow';
 import { FileLicenceStore, EMPTY_LICENCE, type LicenceState } from '../update/licence-store';
 import { SettingsStore } from '../settings/store';
 import { LocalNode } from '../node/local-node';
@@ -663,6 +664,7 @@ interface UpdaterLike {
   autoDownload: boolean;
   autoInstallOnAppQuit: boolean;
   allowPrerelease: boolean;
+  allowDowngrade: boolean;
   channel: string;
   requestHeaders: Record<string, string> | null;
   checkForUpdates: () => Promise<{ updateInfo?: { version?: string } } | null>;
@@ -691,7 +693,9 @@ function updater(): UpdaterLike | null {
       process.env.ZION_UPDATE_CHANNEL === 'beta' || appSettings.load().updateChannel === 'beta'
         ? 'beta'
         : 'stable';
-    up.channel = channel;
+    up.channel = updaterChannel(edition, channel);
+    // Setter `channel` v electron-updater zapíná downgrade — nechceme ho.
+    up.allowDowngrade = false;
     up.allowPrerelease = channel === 'beta';
     up.requestHeaders =
       edition.updateChannel === 'licence-gated' && licenceRef.current.key

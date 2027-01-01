@@ -241,7 +241,7 @@ fn verthash_cpu(h: &[u8], n: u64) -> anyhow::Result<[u8; 32]> {
     let data = DAT.get_or_init(|| {
         for p in [
             std::env::var("VERTHASH_DAT").unwrap_or_default(),
-            "/home/zionserver/verthash.dat".to_string(),
+            "/home/user/verthash.dat".to_string(),
             "./verthash.dat".to_string(),
         ] {
             if !p.is_empty() {
@@ -622,7 +622,7 @@ fn real_main() {
                     // in the usual locations; skip cleanly if absent.
                     let candidates = [
                         std::env::var("VERTHASH_DAT").unwrap_or_default(),
-                        "/home/zionserver/verthash.dat".to_string(),
+                        "/home/user/verthash.dat".to_string(),
                         "./verthash.dat".to_string(),
                     ];
                     let found = candidates

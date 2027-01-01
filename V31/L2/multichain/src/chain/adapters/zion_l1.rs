@@ -12,10 +12,15 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use zion_core::v31_wallet::{build_htlc_claim, build_htlc_lock, build_htlc_refund, SpendableUtxo};
+use zion_core::v31_wallet::{
+    build_htlc_claim, build_htlc_lock, build_htlc_refund, htlc_output_script, SpendableUtxo,
+};
 use zion_l1_types::{Address, Amount, Asset, ChainFamily, ChainId, Hash};
 
-use crate::chain::adapter::{BlockTemplate, ChainAdapter, DepositEvent};
+use crate::chain::adapter::{
+    BlockTemplate, ChainAdapter, DepositEvent, HtlcOperator, SourceLockExpectation,
+    VerifiedSourceLock,
+};
 use crate::error::{MultichainError, MultichainResult};
 use crate::types::{Transfer, TransferDirection};
 use crate::wallet::Keyring;
@@ -407,16 +412,38 @@ impl ZionL1Adapter {
                 "HTLC lock_utxo lookup missing source_pubkey (refund key)".to_string(),
             )
         })?;
-        let refund_address = zion_core::crypto::derive_address(&refund_pk);
+        let claimant_pk = transfer.target_pubkey.ok_or_else(|| {
+            MultichainError::Validation(
+                "HTLC lock_utxo lookup missing target_pubkey (claimant key)".to_string(),
+            )
+        })?;
+        let script = htlc_output_script(
+            &Self::htlc_hashlock(transfer)?,
+            Self::htlc_timelock(transfer)?,
+            &claimant_pk,
+            &refund_pk,
+        );
+        self.find_htlc_utxo(&refund_pk, lock_hash, &script)
+            .await?
+            .ok_or_else(|| {
+                MultichainError::Validation(format!("no HTLC UTXO found for lock tx {lock_id}"))
+            })
+    }
+
+    /// The unspent output of `lock_tx` carrying exactly `script`. Source
+    /// verification and claim/refund share this so they pick the same output.
+    async fn find_htlc_utxo(
+        &self,
+        refund_pk: &[u8; 32],
+        lock_tx: [u8; 32],
+        script: &[u8],
+    ) -> MultichainResult<Option<SpendableUtxo>> {
+        let refund_address = zion_core::crypto::derive_address(refund_pk);
         let utxos = self.get_spendable_utxos(&refund_address).await?;
-        let mut matches: Vec<_> = utxos
+        Ok(utxos
             .into_iter()
-            .filter(|u| u.tx_hash == lock_hash)
-            .collect();
-        matches.sort_by_key(|a| a.output_index);
-        matches.into_iter().next().ok_or_else(|| {
-            MultichainError::Validation(format!("no UTXO found for lock tx {lock_id}"))
-        })
+            .filter(|u| u.tx_hash == lock_tx && u.script == script)
+            .min_by_key(|u| u.output_index))
     }
 
     async fn execute_burn_release(&self, transfer: &Transfer) -> MultichainResult<Hash> {
@@ -530,6 +557,87 @@ impl ChainAdapter for ZionL1Adapter {
         }
 
         Ok(events)
+    }
+
+    fn supports_htlc(&self) -> bool {
+        true
+    }
+
+    fn htlc_operator(&self) -> MultichainResult<HtlcOperator> {
+        let pubkey = self.zion_signing_key()?.verifying_key().to_bytes();
+        let address = self.adapter_address()?;
+        // Claims pay `derive_address(claimant key)`; they must be the same.
+        if address.encoded != zion_core::crypto::derive_address(&pubkey) {
+            return Err(MultichainError::Config(
+                "zion-l1 operator address does not match its HTLC key".to_string(),
+            ));
+        }
+        Ok(HtlcOperator {
+            address,
+            pubkey: Some(pubkey),
+            contract: None,
+        })
+    }
+
+    async fn verify_source_lock(
+        &self,
+        expected: &SourceLockExpectation,
+    ) -> MultichainResult<VerifiedSourceLock> {
+        let refuse =
+            |why: &str| MultichainError::Validation(format!("source lock not verified: {why}"));
+        let refund_pk = expected
+            .refund_pubkey
+            .ok_or_else(|| refuse("missing refund pubkey"))?;
+        let expires_at = expected
+            .expires_at
+            .ok_or_else(|| refuse("missing source_expires_at"))?;
+        let lock_tx_id = expected
+            .lock_tx_id
+            .as_deref()
+            .ok_or_else(|| refuse("missing source_lock_tx_id"))?;
+        let lock_tx: [u8; 32] = hex::decode(lock_tx_id)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| refuse("source_lock_tx_id must be 32 bytes hex"))?;
+        if expected.asset.id.chain != ChainId::ZionL1 || expected.asset.id.contract.is_some() {
+            return Err(refuse("only native ZION can be locked on zion-l1"));
+        }
+        if expires_at < expected.min_expires_at {
+            return Err(refuse("timelock expires too early"));
+        }
+        let operator_pk = self.zion_signing_key()?.verifying_key().to_bytes();
+        if refund_pk == operator_pk {
+            return Err(refuse("refund key must be the user's"));
+        }
+
+        // The script commits hashlock, timeout, claimant and refund key, so an
+        // exact match proves all four.
+        let script = htlc_output_script(&expected.hashlock.0, expires_at, &operator_pk, &refund_pk);
+        let utxo = self
+            .find_htlc_utxo(&refund_pk, lock_tx, &script)
+            .await?
+            .ok_or_else(|| refuse("no unspent output with the expected HTLC script"))?;
+        if u128::from(utxo.amount) < expected.min_amount.0 {
+            return Err(refuse("locked amount is too low"));
+        }
+        let tip = self.current_height().await?;
+        let confirmations = if utxo.block_height == 0 || utxo.block_height > tip {
+            0
+        } else {
+            tip - utxo.block_height + 1
+        };
+        if confirmations < expected.min_confirmations {
+            return Err(refuse(&format!(
+                "{confirmations} of {} confirmations",
+                expected.min_confirmations
+            )));
+        }
+        Ok(VerifiedSourceLock {
+            lock_tx_id: lock_tx_id.to_ascii_lowercase(),
+            amount: Amount::new(u128::from(utxo.amount)),
+            expires_at,
+            sender: zion_core::crypto::derive_address(&refund_pk),
+        })
     }
 
     async fn execute_outbound(&self, transfer: &Transfer) -> MultichainResult<Hash> {

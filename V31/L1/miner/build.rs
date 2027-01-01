@@ -207,6 +207,9 @@ fn main() {
         #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         {
             println!("cargo:rustc-link-lib=OpenCL");
+            // Desktop packages ship libOpenCL.so.1 next to the binary, so the
+            // miner also starts on systems without an OpenCL loader installed.
+            println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
         }
     }
 

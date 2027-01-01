@@ -91,6 +91,17 @@ export function decideUpdate(params: {
   return { action: 'update', candidate, from: currentVersion };
 }
 
+/**
+ * Název kanálu pro `electron-updater` (= předpona manifestu `<kanál>.yml`).
+ *
+ * GitHub release nese `latest*.yml`; se `stable` hledal klient neexistující
+ * `stable.yml` a Public aktualizace od 3.3.7 tiše končily na 404. Update-server
+ * (VIP) manifesty `stable*.yml` servíruje.
+ */
+export function updaterChannel(edition: EditionConfig, channel: UpdateChannel): string {
+  return edition.updateChannel === 'github' && channel === 'stable' ? 'latest' : channel;
+}
+
 /** Hlavičky pro feed — VIP posílá licenci, Public nic. */
 export function feedHeaders(edition: EditionConfig, licence: LicenceState): Record<string, string> {
   const headers: Record<string, string> = { accept: 'application/json' };
@@ -102,7 +113,7 @@ export function feedHeaders(edition: EditionConfig, licence: LicenceState): Reco
 export function feedUrl(edition: EditionConfig, channel: UpdateChannel): string {
   const base =
     edition.updateChannel === 'github'
-      ? 'https://github.com/Zion-TerraNova/v3-Mainnet/releases/latest'
+      ? 'https://github.com/Zion-TerraNova/3.3-Nirvana/releases/latest'
       : 'https://updates.zionterranova.com/api/releases';
   const url = new URL(base);
   if (channel === 'beta') url.searchParams.set('channel', 'beta');

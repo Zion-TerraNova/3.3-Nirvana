@@ -31,7 +31,7 @@ void verushash_init(void) {
 }
 
 /*
- * Compute VerusHash v2.2 of data[0..len].
+ * Compute VerusHash v2.3 of data[0..len].
  * Writes exactly 32 bytes to output.
  *
  * Uses CVerusHashV2bWriter semantics (Write + Finalize2b),
@@ -45,7 +45,7 @@ void verushash_hash(
     uint8_t*       output)
 {
     /* Build the full buffer: header || nonce_LE8
-     * VerusHash v2.2 hashes the entire block header (including nonce).
+     * VerusHash v2.3 hashes the entire block header (including nonce).
      * The nonce is appended as 8 little-endian bytes. */
     size_t buf_len = header_len + 8;
     uint8_t* buf = (uint8_t*)malloc(buf_len);
@@ -59,9 +59,9 @@ void verushash_hash(
         buf[header_len + i] = (uint8_t)(nonce >> (8 * i));
     }
 
-    /* CVerusHashV2 with solutionVersion = SOLUTION_VERUSHHASH_V2_2 (=4)
-     * gives us the correct verusclhash_sv2_2 variant in Finalize2b. */
-    CVerusHashV2 hasher(SOLUTION_VERUSHHASH_V2_2);
+    /* CVerusHashV2 with solutionVersion = SOLUTION_VERUSHHASH_V2_3 (=9)
+     * gives us the correct verusclhash_sv2_3 variant in Finalize2b. */
+    CVerusHashV2 hasher(SOLUTION_VERUSHHASH_V2_3);
     hasher.Reset();
     hasher.Write(buf, buf_len);
     hasher.Finalize2b(output);
@@ -70,7 +70,7 @@ void verushash_hash(
 }
 
 /*
- * Compute VerusHash v2.2 of a complete block header (no nonce appended).
+ * Compute VerusHash v2.3 of a complete block header (no nonce appended).
  * The caller is responsible for embedding the nonce in the header's nonce
  * field (offset 108, 32 bytes) and/or the solution's nonceSpace before
  * calling this function.  Writes exactly 32 bytes to output.
@@ -84,7 +84,7 @@ void verushash_hash_raw(
     size_t         header_len,
     uint8_t*       output)
 {
-    CVerusHashV2 hasher(SOLUTION_VERUSHHASH_V2_2);
+    CVerusHashV2 hasher(SOLUTION_VERUSHHASH_V2_3);
     hasher.Reset();
     hasher.Write(header, header_len);
     hasher.Finalize2b(output);
@@ -133,7 +133,7 @@ double verushash_benchmark(int32_t iterations) {
 }
 
 const char* verushash_version(void) {
-    return "ZION VerusHash v2.2 — production (Haraka+CLHash from VerusCoin)";
+    return "ZION VerusHash v2.3 — production (Haraka+CLHash from VerusCoin)";
 }
 
 /* ====================================================================
@@ -186,7 +186,7 @@ void verushash_hash_half(
     uint8_t*       intermediate64)
 {
     if (!tl_hasher) {
-        tl_hasher = new CVerusHashV2(SOLUTION_VERUSHHASH_V2_2);
+        tl_hasher = new CVerusHashV2(SOLUTION_VERUSHHASH_V2_3);
     }
 
     /* Haraka512 chain hash over the full block data */
@@ -230,7 +230,7 @@ void verushash_hash_half(
 void verushash_prepare_key(const uint8_t* intermediate64)
 {
     if (!tl_hasher) {
-        tl_hasher = new CVerusHashV2(SOLUTION_VERUSHHASH_V2_2);
+        tl_hasher = new CVerusHashV2(SOLUTION_VERUSHHASH_V2_3);
     }
 
     /* GenNewCLKey uses the first 32 bytes of intermediate as seed.
@@ -305,8 +305,8 @@ void verushash_hash_with_nonce(
     /* Copy the 15-byte nonceSpace to positions 32-46 */
     memcpy(tl_curBuf + 32, nonceSpace15, 15);
 
-    /* Run CLHash v2.2 */
-    __m128i acc = __verusclmulwithoutreduction64alignedrepeat_sv2_2(
+    /* Run CLHash v2.3 */
+    __m128i acc = __verusclmulwithoutreduction64alignedrepeat_sv2_3(
         (__m128i*)key, (const __m128i*)tl_curBuf, keyMask, pMoveScratch);
 
     /* Finish CLHash — reduction + GF(2^128) division */
@@ -362,7 +362,7 @@ void verushash_mining_reset(void) {
  * job on this thread.
  * ==================================================================== */
 
-/* Target comparison: VerusHash v2.2 returns the PoW hash in little-endian
+/* Target comparison: VerusHash v2.3 returns the PoW hash in little-endian
  * byte order (byte 0 = LSB, byte 31 = MSB), as per Bitcoin's uint256
  * convention.  The target bytes are big-endian (byte 0 = MSB).  We compare
  * the reversed hash (LE -> BE) against the target as-is (BE).  This matches
@@ -432,8 +432,8 @@ int64_t verushash_scan_nonces(
         /* Copy nonceSpace to curBuf[32..46] */
         memcpy(tl_curBuf + 32, ns, 15);
 
-        /* CLHash v2.2 */
-        __m128i acc = __verusclmulwithoutreduction64alignedrepeat_sv2_2(
+        /* CLHash v2.3 */
+        __m128i acc = __verusclmulwithoutreduction64alignedrepeat_sv2_3(
             (__m128i*)key, (const __m128i*)tl_curBuf, keyMask, pMoveScratch);
 
         /* Reduction + GF(2^128) division */

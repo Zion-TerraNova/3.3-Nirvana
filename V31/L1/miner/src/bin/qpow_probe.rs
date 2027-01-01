@@ -220,7 +220,7 @@ async fn run(
             let nonce_base = qpow::build_nonce(&job.extranonce1, cursor);
             let t0 = Instant::now();
             let res = match miner.mine_batch(&header, &nonce_base, &target, batch) {
-                Ok(r) => r,
+                Ok((hit, _tested)) => hit,
                 Err(e) => {
                     eprintln!("mine_batch error: {e}");
                     return 1;

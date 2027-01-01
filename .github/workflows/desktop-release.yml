@@ -1,0 +1,708 @@
+name: ZION Public Desktop Miner — Multi-OS Release
+
+# Builds the public desktop miner for Linux, Windows and macOS, then uploads
+# the artifacts to the public repository:
+#   https://github.com/Zion-TerraNova/v3-Mainnet
+#
+# Required repository secret:
+#   PUBLIC_RELEASE_TOKEN  -- GitHub PAT with 'repo' or 'public_repo' scope,
+#                            used to upload assets to the public repo.
+#
+# Usage:
+#   1. Set PUBLIC_RELEASE_TOKEN in repository secrets.
+#   2. Run the workflow manually and choose which platforms to build.
+#   3. If a release with the same tag already exists on the public repo, the
+#      new assets are uploaded with --clobber and the release notes are updated.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, e.g. v3.3.6-desktop'
+        required: true
+        type: string
+      draft:
+        description: 'Create as draft release (only used when creating a new release)'
+        required: false
+        default: true
+        type: boolean
+      public_repo:
+        description: 'Target public GitHub repo for desktop release (owner/repo)'
+        required: false
+        default: 'Zion-TerraNova/3.3-Nirvana'
+        type: string
+      build_linux:
+        description: 'Build Linux packages'
+        required: false
+        default: true
+        type: boolean
+      build_windows:
+        description: 'Build Windows packages'
+        required: false
+        default: true
+        type: boolean
+      build_macos:
+        description: 'Build macOS packages (Apple Silicon)'
+        required: false
+        default: true
+        type: boolean
+      build_macos_x64:
+        description: 'Build macOS Intel x64 packages (cross from ARM64)'
+        required: false
+        default: true
+        type: boolean
+      build_windows_vip:
+        description: 'Build Windows VIP packages (NSIS + ZIP, for updates. beta)'
+        required: false
+        default: false
+        type: boolean
+      build_vip:
+        description: 'Build ALL VIP packages (Windows + Linux + macOS arm64/x64) for updates. beta'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  DESKTOP_DIR: 'clients/desktop'
+  # The tracked release/ symlink targets an operator disk and is unavailable in
+  # CI. Use a separate local directory; dist/ must remain the bundled app output.
+  ZION_RELEASE_DIR: 'release-local'
+  PUBLIC_REPO: ${{ github.event_name == 'workflow_dispatch' && inputs.public_repo || 'Zion-TerraNova/v3-Mainnet' }}
+
+defaults:
+  run:
+    working-directory: clients/desktop
+
+jobs:
+  build-linux:
+    name: Build Linux (AppImage + DEB)
+    if: github.event_name == 'push' || inputs.build_linux == true
+    runs-on: ubuntu-22.04 # glibc 2.35: Ubuntu 22.04+, Debian 12+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+          cache-dependency-path: |
+            clients/desktop/package-lock.json
+            package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake ocl-icd-opencl-dev libssl-dev pkg-config
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      # Desktop bundles `@zion/sdk` from source (../../packages/sdk/src),
+      # so typecheck needs the SDK's own dependencies in the root node_modules.
+      - name: Install SDK workspace dependencies for typecheck
+        working-directory: ${{ github.workspace }}
+        run: npm ci --ignore-scripts -w @zion/sdk
+
+      - name: Test and build self-contained public V31 resources (OpenCL + CUDA)
+        working-directory: ${{ github.workspace }}
+        run: |
+          node --test scripts/ops/prepare-desktop-resources.test.mjs
+          node scripts/ops/prepare-desktop-resources.mjs --edition public --cuda
+
+      - name: Check binaries start on a clean PC
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python3 scripts/ops/check-binary-portability.py clients/desktop/resources
+          clients/desktop/resources/zion-miner --print-hardware-json
+
+      - name: Verify client
+        run: npm run verify
+
+      - name: Build Linux packages
+        run: npm run dist:public:linux
+
+      - name: Pack terminal miner
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: python3 scripts/ops/pack-terminal-miner.py linux-x86_64
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux
+          path: |
+            clients/desktop/release-local/*.AppImage
+            clients/desktop/release-local/*.deb
+            clients/desktop/release-local/*.tar.gz
+            clients/desktop/release-local/latest-linux.yml
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (NSIS + ZIP)
+    if: github.event_name == 'push' || inputs.build_windows == true
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+          cache-dependency-path: |
+            clients/desktop/package-lock.json
+            package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install OpenCL via vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } elseif ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { (vcpkg root) }
+          if (-not $vcpkgRoot) { throw "Could not determine vcpkg root" }
+          vcpkg install opencl:x64-windows
+          $openclLib = Join-Path $vcpkgRoot "installed\x64-windows\lib"
+          $openclInc = Join-Path $vcpkgRoot "installed\x64-windows\include"
+          if (-not (Test-Path (Join-Path $openclLib "OpenCL.lib"))) {
+            throw "OpenCL.lib not found in $openclLib"
+          }
+          echo "VCPKG_ROOT=$vcpkgRoot" >> ${env:GITHUB_ENV}
+          echo "LIB=$openclLib;${env:LIB}" >> ${env:GITHUB_ENV}
+          echo "INCLUDE=$openclInc;${env:INCLUDE}" >> ${env:GITHUB_ENV}
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis -y
+          $nsisPath = "C:\Program Files (x86)\NSIS"
+          if (Test-Path $nsisPath) {
+            echo "$nsisPath" >> ${env:GITHUB_PATH}
+          }
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      # Desktop bundles `@zion/sdk` from source (../../packages/sdk/src),
+      # so typecheck needs the SDK's own dependencies in the root node_modules.
+      - name: Install SDK workspace dependencies for typecheck
+        working-directory: ${{ github.workspace }}
+        run: npm ci --ignore-scripts -w @zion/sdk
+
+      - name: Test and build self-contained public V31 resources (OpenCL + CUDA)
+        working-directory: ${{ github.workspace }}
+        run: |
+          node --test scripts/ops/prepare-desktop-resources.test.mjs
+          node scripts/ops/prepare-desktop-resources.mjs --edition public --cuda
+
+      - name: Check binaries start on a clean PC
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python3 scripts/ops/check-binary-portability.py clients/desktop/resources
+          clients/desktop/resources/zion-miner --print-hardware-json
+
+      - name: Verify client
+        run: npm run verify
+
+      - name: Build Windows packages
+        env:
+          LIB: ${{ env.LIB }}
+          INCLUDE: ${{ env.INCLUDE }}
+        run: npm run dist:public:win
+
+      - name: Pack terminal miner
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: python3 scripts/ops/pack-terminal-miner.py win-x64
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: |
+            clients/desktop/release-local/*.exe
+            clients/desktop/release-local/*.zip
+            clients/desktop/release-local/*.exe.blockmap
+            clients/desktop/release-local/latest.yml
+          if-no-files-found: error
+
+      - name: Upload Windows terminal miner and CLI binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-cli-tools
+          path: |
+            clients/desktop/resources/zion-miner.exe
+            clients/desktop/resources/zion-node.exe
+            clients/desktop/resources/zion.exe
+            clients/desktop/resources/derive_addr.exe
+            clients/desktop/resources/BUILD-INFO.txt
+            clients/desktop/resources/SHA256SUMS
+          if-no-files-found: error
+
+  # VIP balíčky jdou na licence-gated `updates.` beta, ne na veřejný GitHub
+  # release — proto samostatný job mimo `release.needs` (a separate output dir).
+  build-windows-vip:
+    name: Build Windows VIP (NSIS + ZIP)
+    if: inputs.build_windows_vip == true || inputs.build_vip == true
+    runs-on: windows-latest
+    env:
+      ZION_RELEASE_DIR: 'release-local-vip'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+          cache-dependency-path: |
+            clients/desktop/package-lock.json
+            package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install OpenCL via vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } elseif ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { (vcpkg root) }
+          if (-not $vcpkgRoot) { throw "Could not determine vcpkg root" }
+          vcpkg install opencl:x64-windows
+          $openclLib = Join-Path $vcpkgRoot "installed\x64-windows\lib"
+          $openclInc = Join-Path $vcpkgRoot "installed\x64-windows\include"
+          if (-not (Test-Path (Join-Path $openclLib "OpenCL.lib"))) {
+            throw "OpenCL.lib not found in $openclLib"
+          }
+          echo "VCPKG_ROOT=$vcpkgRoot" >> ${env:GITHUB_ENV}
+          echo "LIB=$openclLib;${env:LIB}" >> ${env:GITHUB_ENV}
+          echo "INCLUDE=$openclInc;${env:INCLUDE}" >> ${env:GITHUB_ENV}
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis -y
+          $nsisPath = "C:\Program Files (x86)\NSIS"
+          if (Test-Path $nsisPath) {
+            echo "$nsisPath" >> ${env:GITHUB_PATH}
+          }
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Install SDK workspace dependencies for typecheck
+        working-directory: ${{ github.workspace }}
+        run: npm ci --ignore-scripts -w @zion/sdk
+
+      - name: Test and build self-contained VIP V31 resources (OpenCL + CUDA)
+        working-directory: ${{ github.workspace }}
+        run: |
+          node --test scripts/ops/prepare-desktop-resources.test.mjs
+          node scripts/ops/prepare-desktop-resources.mjs --edition vip --cuda
+
+      - name: Check binaries start on a clean PC
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python3 scripts/ops/check-binary-portability.py clients/desktop/resources
+          clients/desktop/resources/zion-miner --print-hardware-json
+
+      - name: Verify client
+        run: npm run verify
+
+      - name: Build Windows VIP packages
+        env:
+          LIB: ${{ env.LIB }}
+          INCLUDE: ${{ env.INCLUDE }}
+        run: npm run dist:win
+
+      - name: Upload Windows VIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-vip
+          path: |
+            clients/desktop/release-local-vip/*.exe
+            clients/desktop/release-local-vip/*.zip
+            clients/desktop/release-local-vip/*.exe.blockmap
+            clients/desktop/release-local-vip/latest.yml
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (DMG)
+    if: github.event_name == 'push' || inputs.build_macos == true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+          cache-dependency-path: |
+            clients/desktop/package-lock.json
+            package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      # Desktop bundles `@zion/sdk` from source (../../packages/sdk/src),
+      # so typecheck needs the SDK's own dependencies in the root node_modules.
+      - name: Install SDK workspace dependencies for typecheck
+        working-directory: ${{ github.workspace }}
+        run: npm ci --ignore-scripts -w @zion/sdk
+
+      - name: Test and build self-contained public V31 resources
+        working-directory: ${{ github.workspace }}
+        run: |
+          node --test scripts/ops/prepare-desktop-resources.test.mjs
+          node scripts/ops/prepare-desktop-resources.mjs --edition public
+
+      - name: Check binaries start on a clean PC
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python3 scripts/ops/check-binary-portability.py clients/desktop/resources
+          clients/desktop/resources/zion-miner --print-hardware-json
+
+      - name: Verify client
+        run: npm run verify
+
+      - name: Build macOS package
+        env:
+          # resources/ contains host-architecture binaries only; never put them
+          # into a package for the other macOS architecture.
+          ZION_MAC_ARCH: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+        run: npm run dist:public:mac
+
+      - name: Pack terminal miner
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: python3 scripts/ops/pack-terminal-miner.py ${{ runner.arch == 'ARM64' && 'mac-arm64' || 'mac-x64' }}
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos
+          path: |
+            clients/desktop/release-local/*.dmg
+            clients/desktop/release-local/*.tar.gz
+            clients/desktop/release-local/*.dmg.blockmap
+            clients/desktop/release-local/*.zip
+            clients/desktop/release-local/latest-mac.yml
+          if-no-files-found: error
+
+  build-macos-x64:
+    name: Build macOS Intel x64 (cross from ARM64)
+    if: github.event_name == 'push' || inputs.build_macos_x64 == true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+          cache-dependency-path: |
+            clients/desktop/package-lock.json
+            package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+      # V31/rust-toolchain.toml pins the toolchain, so the Intel target must be
+      # added to the pinned one, not to @stable.
+      - name: Add Intel target to the pinned toolchain
+        working-directory: V31
+        run: rustup target add x86_64-apple-darwin
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      # Desktop bundles `@zion/sdk` from source (../../packages/sdk/src),
+      # so typecheck needs the SDK's own dependencies in the root node_modules.
+      - name: Install SDK workspace dependencies for typecheck
+        working-directory: ${{ github.workspace }}
+        run: npm ci --ignore-scripts -w @zion/sdk
+
+      - name: Test and build self-contained public V31 resources (x86_64 cross)
+        working-directory: ${{ github.workspace }}
+        run: |
+          node --test scripts/ops/prepare-desktop-resources.test.mjs
+          node scripts/ops/prepare-desktop-resources.mjs --edition public --target x86_64-apple-darwin
+
+      - name: Check binaries start on a clean PC
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python3 scripts/ops/check-binary-portability.py clients/desktop/resources
+          clients/desktop/resources/zion-miner --print-hardware-json
+
+      - name: Verify client
+        run: npm run verify
+
+      - name: Build macOS x64 package
+        env:
+          # resources/ contains host-architecture binaries only.
+          ZION_MAC_ARCH: x64
+        run: npm run dist:public:mac
+
+      - name: Pack terminal miner
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: python3 scripts/ops/pack-terminal-miner.py mac-x64
+
+      - name: Upload macOS x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-x64
+          path: |
+            clients/desktop/release-local/*.dmg
+            clients/desktop/release-local/*.tar.gz
+            clients/desktop/release-local/*.zip
+            clients/desktop/release-local/latest-mac.yml
+          if-no-files-found: error
+
+  build-linux-vip:
+    name: Build Linux VIP (AppImage + DEB)
+    if: inputs.build_vip == true
+    runs-on: ubuntu-22.04 # glibc 2.35: Ubuntu 22.04+, Debian 12+
+    env:
+      ZION_RELEASE_DIR: 'release-local-vip'
+      ZION_DESKTOP_EDITION: vip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+          cache-dependency-path: |
+            clients/desktop/package-lock.json
+            package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake ocl-icd-opencl-dev libssl-dev pkg-config
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install SDK workspace dependencies for typecheck
+        working-directory: ${{ github.workspace }}
+        run: npm ci --ignore-scripts -w @zion/sdk
+      - name: Test and build self-contained VIP V31 resources (OpenCL + CUDA)
+        working-directory: ${{ github.workspace }}
+        run: |
+          node --test scripts/ops/prepare-desktop-resources.test.mjs
+          node scripts/ops/prepare-desktop-resources.mjs --edition vip --cuda
+      - name: Check binaries start on a clean PC
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python3 scripts/ops/check-binary-portability.py clients/desktop/resources
+          clients/desktop/resources/zion-miner --print-hardware-json
+
+      - name: Verify client
+        run: npm run verify
+      - name: Build Linux VIP packages
+        run: npm run dist:linux
+      - name: Upload Linux VIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux-vip
+          path: |
+            clients/desktop/release-local-vip/*.AppImage
+            clients/desktop/release-local-vip/*.deb
+            clients/desktop/release-local-vip/latest-linux.yml
+          if-no-files-found: error
+
+  build-macos-vip:
+    name: Build macOS VIP (Apple Silicon DMG + ZIP)
+    if: inputs.build_vip == true
+    runs-on: macos-latest
+    env:
+      ZION_RELEASE_DIR: 'release-local-vip'
+      ZION_DESKTOP_EDITION: vip
+      ZION_MAC_ARCH: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+          cache-dependency-path: |
+            clients/desktop/package-lock.json
+            package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install SDK workspace dependencies for typecheck
+        working-directory: ${{ github.workspace }}
+        run: npm ci --ignore-scripts -w @zion/sdk
+      - name: Test and build self-contained VIP V31 resources
+        working-directory: ${{ github.workspace }}
+        run: |
+          node --test scripts/ops/prepare-desktop-resources.test.mjs
+          node scripts/ops/prepare-desktop-resources.mjs --edition vip
+      - name: Check binaries start on a clean PC
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python3 scripts/ops/check-binary-portability.py clients/desktop/resources
+          clients/desktop/resources/zion-miner --print-hardware-json
+
+      - name: Verify client
+        run: npm run verify
+      - name: Build macOS VIP package
+        run: npm run dist:mac
+      - name: Upload macOS VIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-vip
+          path: |
+            clients/desktop/release-local-vip/*.dmg
+            clients/desktop/release-local-vip/*.zip
+            clients/desktop/release-local-vip/latest-mac.yml
+          if-no-files-found: error
+
+  build-macos-x64-vip:
+    name: Build macOS VIP Intel x64 (cross from ARM64)
+    if: inputs.build_vip == true
+    runs-on: macos-latest
+    env:
+      ZION_RELEASE_DIR: 'release-local-vip'
+      ZION_DESKTOP_EDITION: vip
+      ZION_MAC_ARCH: x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+          cache-dependency-path: |
+            clients/desktop/package-lock.json
+            package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      # V31/rust-toolchain.toml pins the toolchain, so the Intel target must be
+      # added to the pinned one, not to @stable.
+      - name: Add Intel target to the pinned toolchain
+        working-directory: V31
+        run: rustup target add x86_64-apple-darwin
+      - name: Install Node dependencies
+        run: npm ci
+      - name: Install SDK workspace dependencies for typecheck
+        working-directory: ${{ github.workspace }}
+        run: npm ci --ignore-scripts -w @zion/sdk
+      - name: Test and build self-contained VIP V31 resources
+        working-directory: ${{ github.workspace }}
+        run: |
+          node --test scripts/ops/prepare-desktop-resources.test.mjs
+          node scripts/ops/prepare-desktop-resources.mjs --edition vip --target x86_64-apple-darwin
+      - name: Check binaries start on a clean PC
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          python3 scripts/ops/check-binary-portability.py clients/desktop/resources
+          clients/desktop/resources/zion-miner --print-hardware-json
+
+      - name: Verify client
+        run: npm run verify
+      - name: Build macOS VIP x64 package
+        run: npm run dist:mac
+      - name: Upload macOS VIP x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-x64-vip
+          path: |
+            clients/desktop/release-local-vip/*.dmg
+            clients/desktop/release-local-vip/*.zip
+            clients/desktop/release-local-vip/latest-mac.yml
+          if-no-files-found: error
+
+  release:
+    name: Create or update public release
+    needs: [build-linux, build-windows, build-macos, build-macos-x64]
+    if: >-
+      always() && !cancelled() &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+      contains(needs.*.result, 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: desktop-*
+
+      - name: Validate selected builds and generate checksums
+        working-directory: artifacts
+        env:
+          BUILD_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          export RELEASE_NOTES="$(cat ../clients/desktop/RELEASE_NOTES.md)"
+          python3 ../scripts/ops/prepare-public-release.py desktop
+
+      # Pozn.: `latest.yml`, `latest-linux.yml` a sloučený `latest-mac.yml` už sestaví
+      # a zařadí do SHA256SUMS.txt skript `prepare-public-release.py` výše — bez ručního
+      # přepisování (které při částečných bězích padalo a rozbíjelo macOS feed).
+      - name: Upload public release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-release-bundle
+          path: |
+            artifacts/release/*
+            artifacts/release-notes.md
+          if-no-files-found: error
+
+      - name: Check release token
+        shell: bash
+        run: |
+          if [ -z "${PUBLIC_RELEASE_TOKEN}" ]; then
+            echo "HAS_TOKEN=0" >> "$GITHUB_ENV"
+            echo "::warning::PUBLIC_RELEASE_TOKEN secret is missing; bundle is in public-release-bundle artifact (publish locally via gh)."
+          else
+            echo "HAS_TOKEN=1" >> "$GITHUB_ENV"
+          fi
+        env:
+          PUBLIC_RELEASE_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+
+      - name: Create or update public release
+        if: env.HAS_TOKEN == '1'
+        working-directory: artifacts/release
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          DRAFT_FLAG: ${{ inputs.draft == true && '--draft' || '' }}
+        run: |
+          set -e
+          DESKTOP_VERSION="$(node -p "require('${GITHUB_WORKSPACE}/clients/desktop/package.json').version")"
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          [[ "$RELEASE_TAG" != -* && -n "$RELEASE_TAG" ]]
+          sha256sum --check SHA256SUMS.txt
+          mapfile -t assets < <(find . -maxdepth 1 -type f -printf '%P\n' | sort)
+          if previous=$(gh release view "${RELEASE_TAG}" --repo "${PUBLIC_REPO}" --json assets --jq '.assets[].name'); then
+            # A partial rerun must not replace the checksum index of a larger release.
+            while IFS= read -r asset; do
+              if [[ -n "$asset" && ! -f "$asset" ]]; then
+                echo "::error::Existing asset $asset is missing from this run."
+                exit 1
+              fi
+            done <<< "$previous"
+            echo "Release ${RELEASE_TAG} already exists. Uploading assets with --clobber."
+            gh release upload --repo "${PUBLIC_REPO}" "${RELEASE_TAG}" "${assets[@]}" --clobber
+            gh release edit --repo "${PUBLIC_REPO}" "${RELEASE_TAG}" --title "ZION Public Desktop Miner v${DESKTOP_VERSION}" --notes-file ../release-notes.md
+          else
+            echo "Creating new release ${RELEASE_TAG}."
+            gh release create "${RELEASE_TAG}" \
+              --repo "${PUBLIC_REPO}" \
+              --title "ZION Public Desktop Miner v${DESKTOP_VERSION}" \
+              --notes-file ../release-notes.md \
+              ${DRAFT_FLAG} \
+              "${assets[@]}"
+          fi

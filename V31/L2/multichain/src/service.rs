@@ -783,48 +783,78 @@ impl MultichainService {
         self.swap_executor.get_order(order_id).await
     }
 
-    /// Execute a non-custodial two-sided HTLC swap.
-    pub async fn execute_htlc_swap(
+    /// The WARP BTC flow reads the user's ZION lock too; one hashlock must
+    /// never pay out on both flows.
+    async fn reject_btc_swap_hashlock(&self, hash_hex: &str) -> MultichainResult<()> {
+        if let Some(flow) = &self.btc_swap {
+            if flow.record(hash_hex).await.is_some() {
+                return Err(MultichainError::Forbidden(
+                    "hashlock is already in use".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The reverse check, used before the BTC flow accepts an offer.
+    pub async fn hashlock_used_by_dex(&self, hash_hex: &str) -> MultichainResult<bool> {
+        let has_order = !self
+            .db
+            .lock()
+            .await
+            .load_dex_order_owners_by_htlc_hash(hash_hex)?
+            .is_empty();
+        Ok(has_order || self.htlc.find_record(hash_hex).await?.is_some())
+    }
+
+    /// Create a non-custodial HTLC swap order. Sends nothing on-chain.
+    pub async fn create_htlc_order(
         &self,
         user_id: &str,
         from: &Asset,
         to: &Asset,
         req: &crate::swap::dex::swap_executor::HtlcSwapRequest,
-    ) -> MultichainResult<DexOrder> {
+    ) -> MultichainResult<(
+        DexOrder,
+        crate::swap::dex::swap_executor::SourceLockInstructions,
+    )> {
+        self.reject_btc_swap_hashlock(&req.hashlock.to_hex())
+            .await?;
         self.swap_executor
-            .execute_htlc_swap(user_id, from, to, req)
+            .create_htlc_order(user_id, from, to, req)
             .await
     }
 
-    /// Record the user's source-side lock transaction for an HTLC swap order.
-    pub async fn record_source_htlc_lock(
+    /// Verify the user's source lock on-chain, then lock the target.
+    pub async fn confirm_source_lock(
         &self,
+        caller: &crate::swap::dex::swap_executor::OrderCaller,
         order_id: &str,
-        source_lock_tx_id: &str,
-        source_expires_at: u64,
+        source_lock_tx_id: Option<&str>,
+        source_expires_at: Option<u64>,
     ) -> MultichainResult<DexOrder> {
+        if let Some(hash_hex) = self
+            .swap_executor
+            .get_order(order_id)
+            .await?
+            .and_then(|o| o.htlc_hash)
+        {
+            self.reject_btc_swap_hashlock(&hash_hex).await?;
+        }
         self.swap_executor
-            .record_source_htlc_lock(order_id, source_lock_tx_id, source_expires_at)
+            .confirm_source_lock(caller, order_id, source_lock_tx_id, source_expires_at)
             .await
     }
 
-    /// Claim the source-side HTLC after the user has revealed the preimage.
+    /// Claim the source-side HTLC with the revealed preimage. Operator only.
     pub async fn claim_htlc_swap(
         &self,
+        caller: &crate::swap::dex::swap_executor::OrderCaller,
         order_id: &str,
         secret: &[u8],
-        source_asset: &Asset,
-        source_operator_recipient: &Address,
-        source_user_address: Option<&Address>,
     ) -> MultichainResult<DexOrder> {
         self.swap_executor
-            .claim_htlc_swap(
-                order_id,
-                secret,
-                source_asset,
-                source_operator_recipient,
-                source_user_address,
-            )
+            .claim_htlc_swap(caller, order_id, secret)
             .await
     }
 

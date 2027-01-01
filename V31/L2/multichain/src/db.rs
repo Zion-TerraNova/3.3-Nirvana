@@ -289,6 +289,11 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_dex_orders_user ON dex_orders(user_id);
             CREATE INDEX IF NOT EXISTS idx_dex_orders_status ON dex_orders(status);
 
+            CREATE TABLE IF NOT EXISTS htlc_order_terms (
+                order_id TEXT PRIMARY KEY,
+                data_json TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id TEXT PRIMARY KEY,
                 timestamp TEXT NOT NULL,
@@ -477,6 +482,35 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// Remove an HTLC reservation whose lock was never broadcast.
+    pub fn delete_htlc(&self, hash_hex: &str) -> MultichainResult<()> {
+        self.conn.execute(
+            "DELETE FROM htlc_records WHERE hash_hex = ?1",
+            rusqlite::params![hash_hex],
+        )?;
+        Ok(())
+    }
+
+    /// Server-side terms of an HTLC swap order (JSON).
+    pub fn save_htlc_order_terms(&self, order_id: &str, data_json: &str) -> MultichainResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO htlc_order_terms (order_id, data_json) VALUES (?1, ?2)",
+            rusqlite::params![order_id, data_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_htlc_order_terms(&self, order_id: &str) -> MultichainResult<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT data_json FROM htlc_order_terms WHERE order_id = ?1")?;
+        let mut rows = stmt.query(rusqlite::params![order_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
     }
 
     /// Load a single HTLC record by hash_hex.
@@ -1558,6 +1592,18 @@ impl Db {
         } else {
             Ok(None)
         }
+    }
+
+    /// User ids of every DEX order bound to `htlc_hash` (hex, any case).
+    pub fn load_dex_order_owners_by_htlc_hash(
+        &self,
+        htlc_hash: &str,
+    ) -> MultichainResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT user_id FROM dex_orders WHERE lower(htlc_hash) = lower(?1)")?;
+        let rows = stmt.query_map(rusqlite::params![htlc_hash], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<String>, _>>()?)
     }
 
     /// Load all DEX orders for a user, newest first.

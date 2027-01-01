@@ -536,9 +536,10 @@ void ekam_deeksha_mine(
     __global uchar * restrict scratchpad_pool,
     __constant float * restrict stream_weights,
     uint target_u32,                        /* big-endian u32 target (0=benchmark) */
-    __global uint  * restrict result_flag,  /* 0=not found, 1=found (atomic) */
-    __global ulong * restrict result_nonce, /* winning nonce (written by winner) */
-    __global uchar * restrict result_hash)  /* winning hash (written by winner) */
+    __global uint  * restrict result_flag,  /* number of hits (atomic) */
+    __global ulong * restrict result_nonce, /* nonces of the first max_hits hits */
+    __global uchar * restrict result_hash,  /* their hashes, 32 bytes each */
+    uint max_hits)                          /* 1 = stop at the first hit */
 {
     /* Load AES S-box into __local (LDS) memory — matches CUDA __shared__ */
     __local uchar sbox[SBOX_LDS_SIZE];
@@ -558,7 +559,7 @@ void ekam_deeksha_mine(
      * atomic_add(flag, 0) reads the flag with memory ordering —
      * guarantees visibility across workgroups. Matches CUDA's
      * atomicAdd(result_nonce, 0ULL) early-exit pattern. */
-    if (target_u32 != 0 && atomic_add(result_flag, 0) != 0) return;
+    if (target_u32 != 0 && max_hits == 1 && atomic_add(result_flag, 0) != 0) return;
 
     ulong nonce = nonce_base + (ulong)tid;
 
@@ -600,7 +601,7 @@ void ekam_deeksha_mine(
 
     /* On-device target check — matches CUDA kernel.
      * Big-endian u32 of first 4 hash bytes (lexicographic comparison).
-     * If match: atomic_xchg to claim winner slot, write nonce + hash. */
+     * If match: claim the next result slot, write nonce + hash. */
     if (target_u32 != 0) {
         uint hash_low = (uint)(hash_u64[0] & 0xFFFFFFFFUL);
         uint hash_be = ((hash_low & 0xFFu) << 24) |
@@ -608,10 +609,10 @@ void ekam_deeksha_mine(
                        ((hash_low >> 8) & 0xFF00u) |
                        ((hash_low >> 24) & 0xFFu);
         if (hash_be <= target_u32) {
-            uint old = atomic_xchg(result_flag, 1u);
-            if (old == 0u) {
-                *result_nonce = nonce;
-                __global ulong *rh = (__global ulong*)result_hash;
+            uint slot = atomic_inc(result_flag);
+            if (slot < max_hits) {
+                result_nonce[slot] = nonce;
+                __global ulong *rh = (__global ulong*)(result_hash + 32 * slot);
                 rh[0] = hash_u64[0]; rh[1] = hash_u64[1];
                 rh[2] = hash_u64[2]; rh[3] = hash_u64[3];
             }

@@ -427,8 +427,9 @@ extern "C" __launch_bounds__(128, 4) __global__ void ekam_deeksha_mine(
     uint8_t *output_hashes,
     uint8_t *scratchpad_pool,    /* INTERLEAVED: (blk * total_threads + tid) * 32 */
     uint32_t target_u32,
-    uint64_t *result_nonce,
-    uint8_t *result_hash)
+    uint64_t *result_nonce,      /* [0] = number of hits, [1..] = their nonces */
+    uint8_t *result_hash,        /* 32 bytes per hit */
+    uint32_t max_hits)           /* 1 = stop at the first hit */
 {
     /* Shared memory: AES S-box (256 bytes) */
     __shared__ uint8_t sbox[256];
@@ -446,7 +447,7 @@ extern "C" __launch_bounds__(128, 4) __global__ void ekam_deeksha_mine(
     if (tid >= nonce_count) return;
 
     /* Early exit if solution already found */
-    if (target_u32 != 0 && atomicAdd(result_nonce, 0ULL) != 0xFFFFFFFFFFFFFFFFULL) return;
+    if (target_u32 != 0 && max_hits == 1 && atomicAdd(result_nonce, 0ULL) != 0ULL) return;
 
     uint32_t total_threads = nonce_count;  /* grid covers exactly nonce_count threads */
     uint64_t nonce = nonce_base + (uint64_t)tid;
@@ -494,9 +495,10 @@ extern "C" __launch_bounds__(128, 4) __global__ void ekam_deeksha_mine(
                            ((hash_low >> 8) & 0xFF00u) |
                            ((hash_low >> 24) & 0xFFu);
         if (hash_be <= target_u32) {
-            uint64_t old = atomicCAS(result_nonce, 0xFFFFFFFFFFFFFFFFULL, nonce);
-            if (old == 0xFFFFFFFFFFFFFFFFULL) {
-                uint8_t *rh = result_hash;
+            uint64_t slot = atomicAdd(result_nonce, 1ULL);
+            if (slot < max_hits) {
+                result_nonce[1 + slot] = nonce;
+                uint8_t *rh = result_hash + 32 * slot;
                 uint8_t *hb = (uint8_t*)hash;
                 #pragma unroll
                 for (int i = 0; i < 32; i++) rh[i] = hb[i];

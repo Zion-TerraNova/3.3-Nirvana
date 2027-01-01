@@ -6,12 +6,12 @@
 export const ZION_LINKS = {
   /** Obsahová Brána (`apps/onboard`, D-100 F5 flip). */
   onboard: "https://onboard.zionterranova.com",
-  /** Nativní 3D vesmír ZionEngine na apexu (`ZionEngine/`, D-100). */
-  engine: "https://zionterranova.com",
+  /** Nativní 3D vesmír ZionEngine (`ZionEngine/`, D-100; host `oasis.` od D-108). */
+  engine: "https://oasis.zionterranova.com",
   /** Nativní OASIS zóna uvnitř ZionEngine (D-102, jediná hratelná OASIS cesta). */
-  engineOasis: "https://zionterranova.com/oasis",
+  engineOasis: "https://oasis.zionterranova.com/oasis",
   /** Nativní Nirvana zóna uvnitř ZionEngine (D-066/D-102, vstup serverově za ZION Passem). */
-  engineNirvana: "https://zionterranova.com/nirvana",
+  engineNirvana: "https://oasis.zionterranova.com/nirvana",
   /** Portál — explorer, dokumentace, archiv, peněženka (`apps/portal`). */
   portal: "https://app.zionterranova.com",
   dao: "https://dao.zionterranova.com",

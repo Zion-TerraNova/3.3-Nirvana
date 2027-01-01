@@ -29,6 +29,7 @@ use crate::reconciliation::ReconciliationReport;
 use crate::service::MultichainService;
 use crate::swap::dex::intent::{PathHop, SolverBid, SwapIntent};
 use crate::swap::dex::solver_network::HttpSolverClient;
+use crate::swap::dex::swap_executor::OrderCaller;
 use crate::swap::Pool;
 use crate::types::{Transfer, TransferDirection, TransferEndpoint};
 use crate::zis_auth::{address_from_linked, resolve_zis_auth, ZisClient, ZisUser};
@@ -61,6 +62,9 @@ fn is_dex_write_path(path: &str) -> bool {
         "/v1/swap/solve",
         "/v1/bridge/submit",
         "/v1/multichain/swaps/btc/offer",
+        // Makes the operator wallet broadcast on a public request. `/refund`
+        // stays reachable: after expiry it only returns funds to the locker.
+        "/v1/multichain/swaps/htlc/claim",
     ];
     if EXACT.contains(&path) {
         return true;
@@ -68,8 +72,21 @@ fn is_dex_write_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     matches!(
         parts.as_slice(),
-        ["", "v1", "swap", "intent", _, "bid" | "settle" | "execute" | "broadcast"]
-            | ["", "v1", "swap", "order", _, "htlc-claim"]
+        [
+            "",
+            "v1",
+            "swap",
+            "intent",
+            _,
+            "bid" | "settle" | "execute" | "broadcast"
+        ] | [
+            "",
+            "v1",
+            "swap",
+            "order",
+            _,
+            "htlc-claim" | "htlc-source-lock"
+        ]
     )
 }
 
@@ -185,6 +202,53 @@ fn require_admin(
             return Err(StatusCode::UNAUTHORIZED);
         }
         Ok(())
+    }
+}
+
+/// Identity acting on an existing DEX order — from the session, never from the
+/// request body (AGENTS.md §7). ZIS off has no user identity, so only the
+/// operator key passes (fail closed).
+fn order_caller(
+    state: &AppState,
+    user: Option<&ZisUser>,
+    headers: &HeaderMap,
+) -> Result<OrderCaller, StatusCode> {
+    if !state.zis_client.enabled {
+        require_admin(state, user, headers)?;
+        return Ok(OrderCaller::Operator);
+    }
+    match user {
+        None => Err(StatusCode::UNAUTHORIZED),
+        Some(u) if u.role == "admin" => Ok(OrderCaller::Operator),
+        Some(u) => Ok(OrderCaller::User(u.id.clone())),
+    }
+}
+
+/// Owner of a new order or intent. ZIS on: always the session user and the
+/// body `user` field is ignored. ZIS off: operator key plus an explicit `user`.
+fn order_owner(
+    state: &AppState,
+    user: Option<&ZisUser>,
+    headers: &HeaderMap,
+    body_user: Option<String>,
+) -> Result<String, StatusCode> {
+    if state.zis_client.enabled {
+        return user.map(|u| u.id.clone()).ok_or(StatusCode::UNAUTHORIZED);
+    }
+    require_admin(state, user, headers)?;
+    body_user
+        .filter(|u| !u.trim().is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+
+/// Map a swap-order error to a response; ownership violations are 403.
+fn order_error(e: MultichainError) -> (StatusCode, Json<serde_json::Value>) {
+    match e {
+        MultichainError::Forbidden(_) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"message": e.to_string()})),
+        ),
+        _ => bad_request(&e.to_string()),
     }
 }
 
@@ -1612,6 +1676,30 @@ fn bad_request(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
+/// Run a broadcasting operation in its own task: a client disconnect drops the
+/// handler future, which would otherwise abandon a send halfway.
+async fn detached<T: Send + 'static>(
+    work: impl std::future::Future<Output = MultichainResult<T>> + Send + 'static,
+) -> MultichainResult<T> {
+    tokio::spawn(work)
+        .await
+        .map_err(|e| MultichainError::Internal(format!("HTLC task failed: {e}")))?
+}
+
+/// HTLC records store addresses as `Address::to_string`, i.e. `chain:addr`.
+fn bare_address(stored: &str) -> &str {
+    stored
+        .split_once(':')
+        .map_or(stored, |(_, address)| address)
+}
+
+fn legacy_htlc_forbidden() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({"message": "legacy HTLC record — admin required"})),
+    )
+}
+
 fn decode_pubkey_hex(
     hex: &Option<String>,
 ) -> Result<Option<[u8; 32]>, (StatusCode, Json<serde_json::Value>)> {
@@ -1711,13 +1799,17 @@ async fn htlc_claim(
                 Json(serde_json::json!({"message": "HTLC not found"})),
             )
         })?;
+    // A record without a recorded lock chain predates that check.
+    if !is_admin && record.lock_chain.is_none() {
+        return Err(legacy_htlc_forbidden());
+    }
     let recipient = if is_admin {
         req.target_address
-            .unwrap_or_else(|| record.counterparty_addr.clone())
+            .unwrap_or_else(|| bare_address(&record.counterparty_addr).to_string())
     } else {
         let pinned = match record.claimant_pubkey {
             Some(pk) if to_id == ChainId::ZionL1 => zion_core::crypto::derive_address(&pk),
-            _ => record.counterparty_addr.clone(),
+            _ => bare_address(&record.counterparty_addr).to_string(),
         };
         if pinned.is_empty() {
             return Err((
@@ -1736,7 +1828,7 @@ async fn htlc_claim(
     let source = build_endpoint(
         state.service.as_ref(),
         to_id,
-        Some(record.locker_address.clone()),
+        Some(bare_address(&record.locker_address).to_string()),
         record.amount as u128,
         default_ticker(to_id),
     )
@@ -1804,11 +1896,14 @@ async fn htlc_refund(
                 Json(serde_json::json!({"message": "HTLC not found"})),
             )
         })?;
+    if !is_admin && record.lock_chain.is_none() {
+        return Err(legacy_htlc_forbidden());
+    }
     let locker = if is_admin {
         req.source_address
-            .unwrap_or_else(|| record.locker_address.clone())
+            .unwrap_or_else(|| bare_address(&record.locker_address).to_string())
     } else {
-        record.locker_address.clone()
+        bare_address(&record.locker_address).to_string()
     };
 
     let source = build_endpoint(
@@ -1823,7 +1918,7 @@ async fn htlc_refund(
     let target = build_endpoint(
         state.service.as_ref(),
         from_id,
-        Some(record.counterparty_addr.clone()),
+        Some(bare_address(&record.counterparty_addr).to_string()),
         record.amount as u128,
         default_ticker(from_id),
     )
@@ -2008,6 +2103,15 @@ async fn btc_swap_offer(
         .ok()
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| bad_request("hash_hex must be 32-byte hex"))?;
+    // A hashlock the DEX already uses could pay twice for one user lock.
+    if state
+        .service
+        .hashlock_used_by_dex(&hex::encode(hashlock))
+        .await
+        .map_err(|e| bad_request(&e.to_string()))?
+    {
+        return Err(bad_request("hashlock is already in use"));
+    }
     let user_btc = decode_btc_pubkey(&req.user_btc_pubkey_hex)?;
     let user_zion: [u8; 32] = hex::decode(&req.user_zion_pubkey_hex)
         .ok()
@@ -2125,173 +2229,142 @@ async fn btc_swap_get(
 
 #[derive(Deserialize)]
 struct HtlcSwapCreateRequest {
-    user: String,
+    /// Honoured only with ZIS auth off (operator key); otherwise ignored.
+    #[serde(default)]
+    user: Option<String>,
     from: Asset,
     to: Asset,
     amount_in: u128,
     #[serde(default)]
     min_amount_out: u128,
     hash_hex: String,
-    target_timelock: u64,
-    operator_target_address: String,
+    #[serde(default)]
+    target_lock_secs: Option<u64>,
     target_recipient: String,
-    #[serde(default)]
-    source_user_address: Option<String>,
-    #[serde(default)]
-    source_chain: Option<String>,
-    #[serde(default)]
-    source_amount: Option<u128>,
-    #[serde(default)]
-    source_timelock: Option<u64>,
-    #[serde(default)]
-    source_lock_tx_id: Option<String>,
-    #[serde(default)]
-    source_refund_pubkey_hex: Option<String>,
-    #[serde(default)]
-    source_claimant_pubkey_hex: Option<String>,
-    #[serde(default)]
-    target_refund_pubkey_hex: Option<String>,
+    /// User's claim key for a ZION L1 target.
     #[serde(default)]
     target_claimant_pubkey_hex: Option<String>,
+    /// User's refund key for a ZION L1 source.
+    #[serde(default)]
+    source_refund_pubkey_hex: Option<String>,
 }
 
 async fn swap_htlc(
     State(state): State<AppState>,
     user: Option<Extension<ZisUser>>,
+    headers: HeaderMap,
     Json(req): Json<HtlcSwapCreateRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let _user = resolve_auth_user(state.zis_client.enabled, user)
+    let owner = order_owner(&state, user.as_ref().map(|u| &u.0), &headers, req.user)
         .map_err(|s| (s, Json(serde_json::json!({"message": "unauthorized"}))))?;
 
     let hashlock = Hash::from_hex(&req.hash_hex).ok_or_else(|| bad_request("invalid hash_hex"))?;
-
-    let operator_target = parse_address_string(&req.operator_target_address, req.to.id.chain)
-        .map_err(|e| bad_request(&e.to_string()))?;
     let target_recipient = parse_address_string(&req.target_recipient, req.to.id.chain)
-        .map_err(|e| bad_request(&e.to_string()))?;
-
-    let source_chain = req
-        .source_chain
-        .as_deref()
-        .map(chain_name_to_id)
-        .transpose()
         .map_err(|e| bad_request(&e.to_string()))?;
 
     let htlc_req = crate::swap::dex::swap_executor::HtlcSwapRequest {
         amount_in: Amount::new(req.amount_in),
         min_amount_out: Amount::new(req.min_amount_out),
         hashlock,
-        target_timelock: req.target_timelock,
-        operator_target_address: operator_target,
+        target_lock_secs: req.target_lock_secs,
         target_recipient,
-        source_user_address: req.source_user_address,
-        source_chain,
-        source_amount: req.source_amount.map(Amount::new),
-        source_timelock: req.source_timelock,
-        source_lock_tx_id: req.source_lock_tx_id,
-        source_refund_pubkey: decode_pubkey_hex(&req.source_refund_pubkey_hex)?,
-        source_claimant_pubkey: decode_pubkey_hex(&req.source_claimant_pubkey_hex)?,
-        target_refund_pubkey: decode_pubkey_hex(&req.target_refund_pubkey_hex)?,
         target_claimant_pubkey: decode_pubkey_hex(&req.target_claimant_pubkey_hex)?,
+        source_refund_pubkey: decode_pubkey_hex(&req.source_refund_pubkey_hex)?,
     };
 
     match state
         .service
-        .execute_htlc_swap(&req.user, &req.from, &req.to, &htlc_req)
+        .create_htlc_order(&owner, &req.from, &req.to, &htlc_req)
         .await
     {
-        Ok(order) => Ok(Json(serde_json::json!({
+        Ok((order, source_lock)) => Ok(Json(serde_json::json!({
             "order_id": order.id,
             "status": order.status,
             "amount_out": order.amount_out.0.to_string(),
             "htlc_hash": order.htlc_hash,
-            "tx_hash": order.tx_hash,
+            "source_lock": source_lock,
         }))),
-        Err(e) => Err(bad_request(&e.to_string())),
+        Err(e) => Err(order_error(e)),
     }
 }
 
 #[derive(Deserialize)]
 struct HtlcSwapSourceLockRequest {
-    source_lock_tx_id: String,
-    source_expires_at: u64,
+    /// ZION L1: the lock transaction. EVM finds the lock by hashlock.
+    #[serde(default)]
+    source_lock_tx_id: Option<String>,
+    /// ZION L1: the timeout committed in the lock script.
+    #[serde(default)]
+    source_expires_at: Option<u64>,
 }
 
 async fn swap_htlc_source_lock(
     State(state): State<AppState>,
     user: Option<Extension<ZisUser>>,
+    headers: HeaderMap,
     Path(order_id): Path<String>,
     Json(req): Json<HtlcSwapSourceLockRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let _user = resolve_auth_user(state.zis_client.enabled, user)
+    let caller = order_caller(&state, user.as_ref().map(|u| &u.0), &headers)
         .map_err(|s| (s, Json(serde_json::json!({"message": "unauthorized"}))))?;
 
-    match state
-        .service
-        .record_source_htlc_lock(&order_id, &req.source_lock_tx_id, req.source_expires_at)
-        .await
+    let service = Arc::clone(&state.service);
+    match detached(async move {
+        service
+            .confirm_source_lock(
+                &caller,
+                &order_id,
+                req.source_lock_tx_id.as_deref(),
+                req.source_expires_at,
+            )
+            .await
+    })
+    .await
     {
         Ok(order) => Ok(Json(serde_json::json!({
             "order_id": order.id,
             "status": order.status,
+            "amount_out": order.amount_out.0.to_string(),
+            "tx_hash": order.tx_hash,
         }))),
-        Err(e) => Err(bad_request(&e.to_string())),
+        Err(e) => Err(order_error(e)),
     }
 }
 
 #[derive(Deserialize)]
 struct HtlcSwapClaimRequest {
     secret_hex: String,
-    source_asset: Asset,
-    source_operator_recipient: String,
-    #[serde(default)]
-    source_user_address: Option<String>,
 }
 
 async fn swap_htlc_claim(
     State(state): State<AppState>,
     user: Option<Extension<ZisUser>>,
+    headers: HeaderMap,
     Path(order_id): Path<String>,
     Json(req): Json<HtlcSwapClaimRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let _user = resolve_auth_user(state.zis_client.enabled, user)
+    let caller = order_caller(&state, user.as_ref().map(|u| &u.0), &headers)
         .map_err(|s| (s, Json(serde_json::json!({"message": "unauthorized"}))))?;
 
     let secret = hex::decode(&req.secret_hex).map_err(|_| bad_request("invalid secret_hex"))?;
 
-    let source_operator =
-        parse_address_string(&req.source_operator_recipient, req.source_asset.id.chain)
-            .map_err(|e| bad_request(&e.to_string()))?;
-    let source_user = req
-        .source_user_address
-        .as_deref()
-        .map(|a| parse_address_string(a, req.source_asset.id.chain))
-        .transpose()
-        .map_err(|e| bad_request(&e.to_string()))?;
-
-    match state
-        .service
-        .claim_htlc_swap(
-            &order_id,
-            &secret,
-            &req.source_asset,
-            &source_operator,
-            source_user.as_ref(),
-        )
-        .await
+    let service = Arc::clone(&state.service);
+    match detached(async move { service.claim_htlc_swap(&caller, &order_id, &secret).await }).await
     {
         Ok(order) => Ok(Json(serde_json::json!({
             "order_id": order.id,
             "status": order.status,
             "tx_hash": order.tx_hash,
         }))),
-        Err(e) => Err(bad_request(&e.to_string())),
+        Err(e) => Err(order_error(e)),
     }
 }
 
 #[derive(Deserialize)]
 struct CreateIntentRequest {
-    user: String,
+    /// Honoured only with ZIS auth off (operator key); otherwise ignored.
+    #[serde(default)]
+    user: Option<String>,
     from_chain: String,
     from_ticker: String,
     #[serde(default)]
@@ -2315,16 +2388,17 @@ fn make_asset_id(chain: &str, ticker: &str, contract: Option<String>) -> Multich
 async fn create_intent(
     State(state): State<AppState>,
     user: Option<Extension<ZisUser>>,
+    headers: HeaderMap,
     Json(req): Json<CreateIntentRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let _user = resolve_auth_user(state.zis_client.enabled, user)?;
+    let owner = order_owner(&state, user.as_ref().map(|u| &u.0), &headers, req.user)?;
     let from_asset = make_asset_id(&req.from_chain, &req.from_ticker, req.from_contract)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let to_asset = make_asset_id(&req.to_chain, &req.to_ticker, req.to_contract)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let intent = SwapIntent::new(
-        req.user,
+        owner,
         from_asset,
         to_asset,
         Amount::new(req.amount_in),
@@ -3221,23 +3295,68 @@ mod tests {
         }
     }
 
-    /// Build an in-memory service + router sharing the same service so tests
-    /// can seed HTLC records and observe the result afterwards.
-    fn seeded_htlc_app() -> (Arc<crate::service::MultichainService>, Router) {
+    use crate::swap::dex::swap_executor::htlc_flow::testing::{
+        operator_address, operator_pubkey, MockHtlcAdapter, MockState,
+    };
+
+    /// In-memory service + router over mock HTLC adapters for Base and ZION.
+    fn htlc_app() -> (
+        Arc<crate::service::MultichainService>,
+        Router,
+        Arc<MockState>,
+        Arc<MockState>,
+    ) {
         let mut config = crate::config::MultichainConfig {
             l1_rpc_url: String::new(),
             ..Default::default()
         };
         config.database.path = ":memory:".to_string();
+        let (base_adapter, base) = MockHtlcAdapter::new(ChainId::Base);
+        let (zion_adapter, zion) = MockHtlcAdapter::new(ChainId::ZionL1);
+        let mut registry = crate::chain::adapter::ChainAdapterRegistry::new();
+        registry.register(ChainId::Base, base_adapter);
+        registry.register(ChainId::ZionL1, zion_adapter);
         let service = Arc::new(
-            crate::service::MultichainService::new_with_adapters(
-                config,
-                crate::chain::adapter::ChainAdapterRegistry::new(),
-            )
-            .expect("in-memory service builds"),
+            crate::service::MultichainService::new_with_adapters(config, registry)
+                .expect("in-memory service builds"),
         );
         let app = ApiServer::new(ServerConfig::default(), service.clone()).build_router(true, None);
-        (service, app)
+        (service, app, base, zion)
+    }
+
+    /// An operator ZION lock for `secret`, source lock marked verified.
+    async fn seed_zion_lock(
+        service: &crate::service::MultichainService,
+        secret: [u8; 32],
+        claimant: [u8; 32],
+    ) -> String {
+        use sha2::Digest;
+        let hashlock = Hash::new(sha2::Sha256::digest(secret).into());
+        let end = |a: &str| crate::types::TransferEndpoint {
+            address: zion_l1_types::Address::new(ChainId::ZionL1, a.as_bytes().to_vec(), a)
+                .unwrap(),
+            asset: l1_asset("ZION"),
+            amount: Amount::new(1_000),
+        };
+        let mut transfer = Transfer::new(
+            format!("htlc-lock-{}", hashlock.to_hex()),
+            TransferDirection::Htlc,
+            end("zion1operatorlocker"),
+            end("zion1committedcounterparty"),
+        );
+        transfer.hashlock = Some(hashlock);
+        let expires = chrono::Utc::now().timestamp() + 3600;
+        transfer.timelock = Some(expires as u64);
+        transfer.source_pubkey = Some(operator_pubkey());
+        transfer.target_pubkey = Some(claimant);
+        // The mock reports no confirmations yet, which `initiate` surfaces.
+        assert!(service.htlc().initiate(&mut transfer).await.is_err());
+        service
+            .htlc()
+            .set_source_lock(&hashlock.to_hex(), "user-src-tx", expires)
+            .await
+            .unwrap();
+        hashlock.to_hex()
     }
 
     /// Trustless claim path: an anonymous caller with a valid preimage may
@@ -3246,37 +3365,14 @@ mod tests {
     /// funds; only admin sessions keep the override (rescue path).
     #[tokio::test]
     async fn htlc_claim_public_pins_recipient_to_committed_claimant() {
-        use sha2::Digest;
-        let (service, app) = seeded_htlc_app();
+        let _env = DexEnv::set("1");
+        let (service, app, _, _) = htlc_app();
+        let claim_uri = "/v1/multichain/swaps/htlc/claim";
 
         let secret = [0x42u8; 32];
-        let hashlock = Hash::new(sha2::Sha256::digest(secret).into());
-        let hash_hex = hashlock.to_hex();
         let claimant_pk = [0x09u8; 32];
         let claimant_addr = zion_core::crypto::derive_address(&claimant_pk);
-        let expires = chrono::Utc::now().timestamp() + 3600;
-        service
-            .htlc()
-            .register_external_lock(
-                hashlock,
-                "zion1operatorlocker",
-                1_000,
-                "oplock-tx",
-                expires,
-                "bitcoin",
-                "zion1committedcounterparty",
-                None,
-                Some(claimant_pk),
-            )
-            .await
-            .unwrap();
-        service
-            .htlc()
-            .set_source_lock(&hash_hex, "user-src-tx", expires)
-            .await
-            .unwrap();
-
-        let claim_uri = "/v1/multichain/swaps/htlc/claim";
+        let hash_hex = seed_zion_lock(&service, secret, claimant_pk).await;
         let body = serde_json::json!({
             "hash_hex": hash_hex,
             "secret_hex": hex::encode(secret),
@@ -3298,29 +3394,7 @@ mod tests {
         );
 
         // Wrong preimage is still rejected for public callers.
-        let secret2 = [0x43u8; 32];
-        let hashlock2 = Hash::new(sha2::Sha256::digest(secret2).into());
-        let hash_hex2 = hashlock2.to_hex();
-        service
-            .htlc()
-            .register_external_lock(
-                hashlock2,
-                "zion1operatorlocker",
-                1_000,
-                "oplock-tx2",
-                expires,
-                "bitcoin",
-                claimant_addr.as_str(),
-                None,
-                Some(claimant_pk),
-            )
-            .await
-            .unwrap();
-        service
-            .htlc()
-            .set_source_lock(&hash_hex2, "user-src-tx2", expires)
-            .await
-            .unwrap();
+        let hash_hex2 = seed_zion_lock(&service, [0x43; 32], claimant_pk).await;
         let bad = serde_json::json!({
             "hash_hex": hash_hex2,
             "secret_hex": hex::encode([0x00u8; 32]),
@@ -3329,32 +3403,13 @@ mod tests {
         let status = call(&app, "POST", claim_uri, Some(bad), None, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "wrong preimage must fail");
 
-        // Admin keeps the target_address override — on a legacy record with
-        // no committed claimant_pubkey (records that commit one reject even
-        // admin overrides in `do_claim`, matching the on-chain script).
+        // Admin keeps the target_address override — on a record with no
+        // committed claimant_pubkey.
         let secret3 = [0x44u8; 32];
-        let hashlock3 = Hash::new(sha2::Sha256::digest(secret3).into());
-        let hash_hex3 = hashlock3.to_hex();
-        service
-            .htlc()
-            .register_external_lock(
-                hashlock3,
-                "zion1operatorlocker",
-                1_000,
-                "oplock-tx3",
-                expires,
-                "bitcoin",
-                "zion1legacycp",
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        service
-            .htlc()
-            .set_source_lock(&hash_hex3, "user-src-tx3", expires)
-            .await
-            .unwrap();
+        let hash_hex3 = seed_zion_lock(&service, secret3, claimant_pk).await;
+        let mut record = service.htlc().get_record(&hash_hex3).await.unwrap();
+        record.claimant_pubkey = None;
+        service.htlc().replace_record_for_test(record).await;
         let ok = serde_json::json!({
             "hash_hex": hash_hex3,
             "secret_hex": hex::encode(secret3),
@@ -3380,77 +3435,133 @@ mod tests {
     }
 
     /// Public refund path: anyone may trigger a refund (it can only pay the
-    /// committed locker), but `source_address` must not redirect it, and the
-    /// timelock must have expired.
+    /// committed locker), but `source_address` must not redirect it, the
+    /// timelock must have expired and `from` cannot pick another chain.
     #[tokio::test]
-    async fn htlc_refund_public_pins_locker_and_expiry() {
-        use sha2::Digest;
-        let (service, app) = seeded_htlc_app();
+    async fn htlc_refund_public_pins_locker_chain_and_expiry() {
+        let (service, app, base, zion) = htlc_app();
         let refund_uri = "/v1/multichain/swaps/htlc/refund";
+        let refund = |hash: &str, from: &str| {
+            serde_json::json!({
+                "hash_hex": hash,
+                "from": from,
+                "source_address": "zion1attacker",
+            })
+        };
 
-        // Not-yet-expired lock: refund must fail even for public callers.
-        let live_hashlock = Hash::new(sha2::Sha256::digest([0x51u8; 32]).into());
-        let live_hex = live_hashlock.to_hex();
-        let future = chrono::Utc::now().timestamp() + 3600;
-        service
-            .htlc()
-            .register_external_lock(
-                live_hashlock,
-                "zion1locker",
-                1_000,
-                "live-tx",
-                future,
-                "bitcoin",
-                "zion1cp",
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let early = serde_json::json!({
-            "hash_hex": live_hex,
-            "from": "zion",
-            "source_address": "zion1attacker",
-        });
-        let status = call(&app, "POST", refund_uri, Some(early), None, None).await;
+        let hash_hex = seed_zion_lock(&service, [0x52; 32], [9; 32]).await;
+        let status = call(
+            &app,
+            "POST",
+            refund_uri,
+            Some(refund(&hash_hex, "zion")),
+            None,
+            None,
+        )
+        .await;
         assert_eq!(
             status,
             StatusCode::BAD_REQUEST,
             "unexpired refund must fail"
         );
 
-        // Expired lock: public refund succeeds, payout stays with the locker.
-        let dead_hashlock = Hash::new(sha2::Sha256::digest([0x52u8; 32]).into());
-        let dead_hex = dead_hashlock.to_hex();
-        let past = chrono::Utc::now().timestamp() - 60;
-        service
-            .htlc()
-            .register_external_lock(
-                dead_hashlock,
-                "zion1rightful_locker",
-                1_000,
-                "dead-tx",
-                past,
-                "bitcoin",
-                "zion1cp",
+        let mut record = service.htlc().get_record(&hash_hex).await.unwrap();
+        record.expires_at = chrono::Utc::now().timestamp() - 600;
+        service.htlc().replace_record_for_test(record.clone()).await;
+
+        // No adapter, or an adapter of another chain: nothing is marked.
+        for from in ["bitcoin", "ethereum", "base"] {
+            let status = call(
+                &app,
+                "POST",
+                refund_uri,
+                Some(refund(&hash_hex, from)),
                 None,
                 None,
             )
-            .await
-            .unwrap();
-        let refund = serde_json::json!({
-            "hash_hex": dead_hex,
-            "from": "zion",
-            "source_address": "zion1attacker",
-        });
-        let status = call(&app, "POST", refund_uri, Some(refund), None, None).await;
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{from}");
+        }
+        assert_eq!(base.sent.lock().unwrap().len(), 0);
+        assert_eq!(
+            service.htlc().get_record(&hash_hex).await.unwrap().state,
+            crate::swap::htlc::SwapState::Pending
+        );
+
+        // A record that predates the chain check needs an admin.
+        let mut legacy = record.clone();
+        legacy.lock_chain = None;
+        service.htlc().replace_record_for_test(legacy).await;
+        let status = call(
+            &app,
+            "POST",
+            refund_uri,
+            Some(refund(&hash_hex, "zion")),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        service.htlc().replace_record_for_test(record).await;
+
+        let status = call(
+            &app,
+            "POST",
+            refund_uri,
+            Some(refund(&hash_hex, "zion")),
+            None,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "expired refund must pass publicly");
-        let rec = service.htlc().get_record(&dead_hex).await.unwrap();
+        let rec = service.htlc().get_record(&hash_hex).await.unwrap();
         assert_eq!(
             rec.release_recipient.as_deref(),
-            Some("zion1rightful_locker"),
+            Some("zion-l1:zion1operatorlocker"),
             "refund must pin to the committed locker, not source_address"
         );
+        assert_eq!(zion.sent.lock().unwrap().len(), 2, "lock + refund");
+    }
+
+    /// An expired EVM target lock of the operator is recoverable: records
+    /// store `chain:addr`, which the handler has to unwrap.
+    #[tokio::test]
+    async fn htlc_refund_recovers_an_evm_lock() {
+        use sha2::Digest;
+        let (service, app, base, _) = htlc_app();
+        let hashlock = Hash::new(sha2::Sha256::digest([0x71u8; 32]).into());
+        let end = crate::types::TransferEndpoint {
+            address: operator_address(ChainId::Base),
+            asset: eth_asset(),
+            amount: Amount::new(1_000),
+        };
+        let mut lock = Transfer::new(
+            format!("htlc-lock-{}", hashlock.to_hex()),
+            TransferDirection::Htlc,
+            end.clone(),
+            end,
+        );
+        lock.hashlock = Some(hashlock);
+        lock.timelock = Some(chrono::Utc::now().timestamp() as u64 + 3600);
+        assert!(service.htlc().initiate(&mut lock).await.is_err());
+        let mut record = service.htlc().get_record(&hashlock.to_hex()).await.unwrap();
+        record.expires_at = chrono::Utc::now().timestamp() - 600;
+        service.htlc().replace_record_for_test(record).await;
+
+        let body = serde_json::json!({ "hash_hex": hashlock.to_hex(), "from": "base" });
+        let status = call(
+            &app,
+            "POST",
+            "/v1/multichain/swaps/htlc/refund",
+            Some(body),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sent = base.sent.lock().unwrap();
+        assert!(sent[1].id.starts_with("htlc-refund-"));
+        assert_eq!(sent[1].source.address, operator_address(ChainId::Base));
     }
 
     #[tokio::test]
@@ -3474,9 +3585,11 @@ mod tests {
             "/v1/swap/intent/int-1/execute",
             "/v1/swap/intent/int-1/broadcast",
             "/v1/swap/order/ord-1/htlc-claim",
+            "/v1/swap/order/ord-1/htlc-source-lock",
             "/v1/swap/solve",
             "/v1/bridge/submit",
             "/v1/multichain/swaps/btc/offer",
+            "/v1/multichain/swaps/htlc/claim",
         ];
         for value in [None, Some("0")] {
             match value {
@@ -3484,23 +3597,406 @@ mod tests {
                 None => std::env::remove_var("DEX_EXECUTION_ENABLED"),
             }
             for path in write_cases {
-                let status = call(&app, "POST", path, Some(serde_json::json!({})), None, Some("operator-key")).await;
-                assert_eq!(status, StatusCode::FORBIDDEN, "{path} must be 403 when DEX_EXECUTION_ENABLED={value:?}");
+                let status = call(
+                    &app,
+                    "POST",
+                    path,
+                    Some(serde_json::json!({})),
+                    None,
+                    Some("operator-key"),
+                )
+                .await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{path} must be 403 when DEX_EXECUTION_ENABLED={value:?}"
+                );
             }
             // Read cesty a systémové/operatorské mutace nejsou DEX kill-switchem blokovány.
-            for path in ["/v1/swap/quote", "/v1/swap/quote/multi", "/v1/swap/amm/pair"] {
-                let status = call(&app, "POST", path, Some(serde_json::json!({})), None, Some("operator-key")).await;
-                assert_ne!(status, StatusCode::FORBIDDEN, "read {path} must not be blocked by DEX kill-switch");
+            for path in [
+                "/v1/swap/quote",
+                "/v1/swap/quote/multi",
+                "/v1/swap/amm/pair",
+            ] {
+                let status = call(
+                    &app,
+                    "POST",
+                    path,
+                    Some(serde_json::json!({})),
+                    None,
+                    Some("operator-key"),
+                )
+                .await;
+                assert_ne!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "read {path} must not be blocked by DEX kill-switch"
+                );
             }
         }
         std::env::set_var("DEX_EXECUTION_ENABLED", "1");
-        for path in ["/v1/swap/execute", "/v1/swap/liquidity/add", "/v1/bridge/submit"] {
-            let status = call(&app, "POST", path, Some(serde_json::json!({})), None, Some("operator-key")).await;
-            assert_ne!(status, StatusCode::FORBIDDEN, "write {path} must not be kill-switched when enabled");
+        for path in [
+            "/v1/swap/execute",
+            "/v1/swap/liquidity/add",
+            "/v1/bridge/submit",
+        ] {
+            let status = call(
+                &app,
+                "POST",
+                path,
+                Some(serde_json::json!({})),
+                None,
+                Some("operator-key"),
+            )
+            .await;
+            assert_ne!(
+                status,
+                StatusCode::FORBIDDEN,
+                "write {path} must not be kill-switched when enabled"
+            );
         }
         match prev {
             Some(v) => std::env::set_var("DEX_EXECUTION_ENABLED", v),
             None => std::env::remove_var("DEX_EXECUTION_ENABLED"),
+        }
+    }
+
+    // ── Vlastnictví HTLC objednávek a identita ze session ──────────────
+
+    /// Sets `DEX_EXECUTION_ENABLED` for one test and restores it on drop.
+    struct DexEnv {
+        prev: Option<String>,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl DexEnv {
+        fn set(value: &str) -> Self {
+            let guard = DEX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var("DEX_EXECUTION_ENABLED").ok();
+            std::env::set_var("DEX_EXECUTION_ENABLED", value);
+            Self {
+                prev,
+                _guard: guard,
+            }
+        }
+    }
+
+    impl Drop for DexEnv {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("DEX_EXECUTION_ENABLED", v),
+                None => std::env::remove_var("DEX_EXECUTION_ENABLED"),
+            }
+        }
+    }
+
+    fn session(id: &str, role: &str) -> Option<ZisUser> {
+        let mut user = test_zis_user(role);
+        user.id = id.to_string();
+        Some(user)
+    }
+
+    fn l1_asset(ticker: &str) -> Asset {
+        Asset::native(ChainId::ZionL1, ticker, 6, ticker)
+    }
+
+    /// HTLC app with a Base ETH / ZION pool.
+    async fn dex_app() -> (
+        Arc<crate::service::MultichainService>,
+        Router,
+        Arc<MockState>,
+        Arc<MockState>,
+    ) {
+        let (service, app, base, zion) = htlc_app();
+        let pool = serde_json::json!({
+            "id": 1,
+            "asset_a": eth_asset(),
+            "asset_b": l1_asset("ZION"),
+            "reserve_a": 10_000_000_000_000_000_u64,
+            "reserve_b": 1_000_000_000_000_u64,
+            "fee_bps": 30,
+        });
+        service
+            .deploy_pool(serde_json::from_value(pool).unwrap())
+            .await
+            .unwrap();
+        (service, app, base, zion)
+    }
+
+    fn eth_asset() -> Asset {
+        Asset::native(ChainId::Base, "ETH", 18, "Ether")
+    }
+
+    /// ETH → ZION, plus the operator fields an old client (or attacker) sends.
+    fn htlc_swap_body(secret: [u8; 32], body_user: &str) -> serde_json::Value {
+        use sha2::Digest;
+        let claimant = [9u8; 32];
+        serde_json::json!({
+            "user": body_user,
+            "from": eth_asset(),
+            "to": l1_asset("ZION"),
+            "amount_in": 1_000_000_000_000_000_u64,
+            "hash_hex": hex::encode(sha2::Sha256::digest(secret)),
+            "target_recipient": zion_core::crypto::derive_address(&claimant),
+            "target_claimant_pubkey_hex": hex::encode(claimant),
+            "operator_target_address": "zion1attacker",
+            "target_refund_pubkey_hex": hex::encode(claimant),
+            "source_lock_tx_id": "fake-tx",
+        })
+    }
+
+    /// Creates an HTLC order through the API as `owner`; returns (id, hash).
+    async fn create_htlc_order(
+        service: &crate::service::MultichainService,
+        app: &Router,
+        secret: [u8; 32],
+        owner: &str,
+    ) -> (String, String) {
+        use sha2::Digest;
+        let status = call(
+            app,
+            "POST",
+            "/v1/swap/htlc",
+            Some(htlc_swap_body(secret, "someone-else")),
+            session(owner, "user"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // The body `user` is ignored: the order belongs to the session user.
+        assert!(service
+            .orders_for_user("someone-else")
+            .await
+            .unwrap()
+            .is_empty());
+        let hash_hex = hex::encode(sha2::Sha256::digest(secret));
+        let order = service
+            .orders_for_user(owner)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|o| o.htlc_hash.as_deref() == Some(hash_hex.as_str()))
+            .expect("order owned by session user");
+        (order.id, hash_hex)
+    }
+
+    #[tokio::test]
+    async fn htlc_source_lock_is_gated_by_kill_switch_owner_and_chain() {
+        use std::sync::atomic::Ordering;
+        let env = DexEnv::set("1");
+        let (service, app, base, zion) = dex_app().await;
+        let (order_id, hash_hex) = create_htlc_order(&service, &app, [0x61; 32], "owner").await;
+        assert_eq!(zion.sent.lock().unwrap().len(), 0, "creating sends nothing");
+        drop(env);
+
+        let uri = format!("/v1/swap/order/{order_id}/htlc-source-lock");
+        let body = serde_json::json!({});
+        let post = |user| call(&app, "POST", uri.as_str(), Some(body.clone()), user, None);
+
+        let env = DexEnv::set("0");
+        assert_eq!(post(session("owner", "user")).await, StatusCode::FORBIDDEN);
+        assert!(base.checked.lock().unwrap().is_empty());
+        drop(env);
+
+        let _env = DexEnv::set("1");
+        assert_eq!(
+            post(session("attacker", "user")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(post(None).await, StatusCode::UNAUTHORIZED);
+
+        base.reject_source.store(true, Ordering::SeqCst);
+        assert_eq!(
+            post(session("owner", "user")).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(zion.sent.lock().unwrap().len(), 0);
+        assert!(service.htlc().get_record(&hash_hex).await.is_none());
+
+        base.reject_source.store(false, Ordering::SeqCst);
+        assert_eq!(post(session("owner", "user")).await, StatusCode::OK);
+        let sent = zion.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        // Neither the operator address nor the refund key came from the body.
+        assert_eq!(sent[0].source.address, operator_address(ChainId::ZionL1));
+        assert_eq!(sent[0].source_pubkey, Some(operator_pubkey()));
+    }
+
+    #[tokio::test]
+    async fn htlc_order_claim_is_operator_only() {
+        let _env = DexEnv::set("1");
+        let (service, app, base, _) = dex_app().await;
+        let secret = [0x63; 32];
+        let (order_id, _) = create_htlc_order(&service, &app, secret, "owner").await;
+        let status = call(
+            &app,
+            "POST",
+            &format!("/v1/swap/order/{order_id}/htlc-source-lock"),
+            Some(serde_json::json!({})),
+            session("owner", "user"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let uri = format!("/v1/swap/order/{order_id}/htlc-claim");
+        // A recipient in the body is not part of the API any more.
+        let body = serde_json::json!({
+            "secret_hex": hex::encode(secret),
+            "source_operator_recipient": format!("0x{}", "66".repeat(20)),
+        });
+        for caller in [session("owner", "user"), session("attacker", "user")] {
+            let status = call(&app, "POST", &uri, Some(body.clone()), caller, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert!(base.sent.lock().unwrap().is_empty());
+
+        let status = call(
+            &app,
+            "POST",
+            &uri,
+            Some(body),
+            session("ops", "admin"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            base.sent.lock().unwrap()[0].target.address,
+            operator_address(ChainId::Base)
+        );
+    }
+
+    /// Hashlocks are public on-chain; reusing one must not hand a second user
+    /// an order (and with it ownership) over the first user's HTLC record,
+    /// and the BTC flow must not accept one the DEX already uses.
+    #[tokio::test]
+    async fn htlc_swap_rejects_another_users_hashlock() {
+        let _env = DexEnv::set("1");
+        let (service, app, _, _) = dex_app().await;
+        let secret = [0x64; 32];
+        let (_, hash_hex) = create_htlc_order(&service, &app, secret, "owner").await;
+        let post = |secret| {
+            call(
+                &app,
+                "POST",
+                "/v1/swap/htlc",
+                Some(htlc_swap_body(secret, "owner")),
+                session("attacker", "user"),
+                None,
+            )
+        };
+        assert_eq!(post(secret).await, StatusCode::FORBIDDEN);
+        assert!(service
+            .orders_for_user("attacker")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(service.hashlock_used_by_dex(&hash_hex).await.unwrap());
+
+        // A record that no swap order created (operator / BTC flow) is
+        // not claimable by creating an order on top of it either.
+        use sha2::Digest;
+        let other = [0x65; 32];
+        let other_hash = Hash::new(sha2::Sha256::digest(other).into());
+        assert!(!service
+            .hashlock_used_by_dex(&other_hash.to_hex())
+            .await
+            .unwrap());
+        seed_zion_lock(&service, other, [9; 32]).await;
+        assert_eq!(post(other).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn create_intent_takes_user_from_session_not_body() {
+        let _env = DexEnv::set("1");
+        let (_, app, _, _) = dex_app().await;
+        let body = serde_json::json!({
+            "user": "victim",
+            "from_chain": "zion",
+            "from_ticker": "ZION",
+            "to_chain": "zion",
+            "to_ticker": "USDC",
+            "amount_in": 1_000_000_u64,
+            "min_amount_out": 1_u64,
+            "deadline": u64::MAX,
+        });
+        let status = call(
+            &app,
+            "POST",
+            "/v1/swap/intent",
+            Some(body.clone()),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous");
+
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/swap/intent")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                1234,
+            ))));
+        req.extensions_mut()
+            .insert(session("attacker", "user").unwrap());
+        let res = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let id = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["intent_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mut req = Request::builder()
+            .uri(format!("/v1/swap/intent/{id}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                1234,
+            ))));
+        let res = tower::ServiceExt::oneshot(app.clone(), req).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let intent = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+        assert_eq!(intent["intent"]["user"], "attacker");
+    }
+
+    /// ZIS off has no user identity: these routes are operator-only.
+    #[tokio::test]
+    async fn order_routes_zis_off_require_operator_key() {
+        let _env = DexEnv::set("1");
+        let intent = serde_json::json!({
+            "user": "zion1user", "from_chain": "zion", "from_ticker": "ZION",
+            "to_chain": "zion", "to_ticker": "USDC", "amount_in": 1,
+            "min_amount_out": 1, "deadline": u64::MAX,
+        });
+        let cases = [
+            ("/v1/swap/intent", intent),
+            ("/v1/swap/htlc", htlc_swap_body([0x66; 32], "zion1user")),
+            (
+                "/v1/swap/order/ord-1/htlc-source-lock",
+                serde_json::json!({}),
+            ),
+            (
+                "/v1/swap/order/ord-1/htlc-claim",
+                serde_json::json!({ "secret_hex": "00" }),
+            ),
+        ];
+        let app = test_router(false, None);
+        for (uri, body) in cases {
+            let status = call(&app, "POST", uri, Some(body), None, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri} no key configured");
         }
     }
 }

@@ -21,6 +21,9 @@ pub enum MultichainError {
     #[error("validation failed: {0}")]
     Validation(String),
 
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 

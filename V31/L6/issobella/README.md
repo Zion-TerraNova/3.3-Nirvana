@@ -47,7 +47,7 @@ This crate implements the `zion-issobella` daemon: an Axum HTTP service backed b
 
 ```bash
 # Build
-cd /home/zionserver/2.9.6-main
+cd /home/user/2.9.6-main
  cargo build --release -p zion-issobella
 
 # Run with defaults

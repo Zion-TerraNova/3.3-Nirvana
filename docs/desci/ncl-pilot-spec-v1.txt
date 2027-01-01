@@ -1,0 +1,54 @@
+ZION-NCL-PILOT-SPEC v1.1
+========================
+(changelog v1.1, 2026-11-22: float precision %.12e -> %.10e — the
+independent numpy verifier showed last-digit flips on 4/54 keys at
+13 sig digits; 11 sig digits gives ~25x margin over observed
+cross-stack libm differences. Spec bytes changed -> new input_hash;
+v1 was never deployed.)
+series   : docs/desci/ (Issobella DeSci papers, L1-anchored repository)
+paper    : 01-alcubierre-ekam-metric-draft.md (HYPOTÉZA, falsification F1–F6)
+job      : alcubierre-ekam-scan — deterministic wall-gradient functional scan
+
+INPUT    : none — the job is fully described by this spec; input_hash =
+           blake3(bytes of this file, UTF-8, exactly as committed)
+
+KERNEL   : Phi[f] = ∫ (df/dr)^2 r^2 dr  (trapezoid rule), bubble radius
+           R = 1, all lengths in units of R. df/dr by central differences
+           (2nd-order interior, 1st-order edges — boundary contribution
+           is ~0 because f' vanishes there).
+
+GRID     : r uniform on [0, 4], n = 200001 points (h = 2e-5).
+
+PROFILES : f_std(r; sigma)  = 0.5*(tanh(sigma*(r+1)) - tanh(sigma*(r-1)))
+                              / tanh(sigma)
+           sigma grid        = {4, 8, 16}
+           thick lever       = f_std with sigma/s, s in {2, 4}
+           ekam wall         = f_std * (1 + eps*S(r)), S = rms-normalised
+                              sum of K cosines at Phi-spaced frequencies
+                              nu_{k+1} = Phi*nu_k, nu0 = 2*pi*4/width,
+                              amplitude taper a_k = Phi^(-k/2), phases
+                              phi_k = 0.7k, window = 8% of band width at
+                              each edge; band = {|f_std'| > 1e-4} UNION
+                              {r in (1 - 6/sigma, 1 + 6/sigma)}
+                              eps grid = {0.05, 0.10, 0.15, 0.30}
+                              K   grid = {3, 5, 8}
+           cascade wall      = sum_j (Phi^-j / sum Phi^-j) * ramp_j,
+                              ramp_j = 0.5*(1 + tanh(s_j*(c_j - r))),
+                              s_j = 2/w_j, w_j = w0*Phi^-j, w0 = 2/sigma,
+                              c_j = 1 - 0.1*w0*j, clipped to [0,1],
+                              K in {3, 5, 8}
+
+OUTPUT   : canonical JSON object, keys in the order emitted by the
+           reference implementation, every float formatted %.10e
+           (11 significant digits — absorbs last-ulp libm differences
+           in tanh/cos AND accumulation-order noise across numeric
+           stacks; verified 2026-11-22 against numpy, max rel diff
+           3.8e-13 << 1e-11 quantum). output_hash =
+           blake3(canonical_json_utf8).
+
+VERIFY   : any worker recomputing this spec must reproduce output_hash.
+           Independent cross-checks: docs/desci/alcubierre_ekam_energy.py
+           (Python/numpy research reference, same functional, finer
+           grid) and docs/desci/ncl_pilot_verify.py (second full
+           implementation — reproduces canonical JSON + output_hash;
+           run: python3 ncl_pilot_verify.py).

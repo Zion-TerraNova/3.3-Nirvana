@@ -1370,33 +1370,43 @@ impl MinerRuntime {
                         }
                         Err(e) => {
                             gpu_qpow_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return Err::<Option<crate::gpu::QpowGpuResult>, anyhow::Error>(
-                                anyhow::anyhow!("qpow backend init: {e}"),
-                            );
+                            return Err::<
+                                (Option<crate::gpu::QpowGpuResult>, u64, f64),
+                                anyhow::Error,
+                            >(anyhow::anyhow!(
+                                "qpow backend init: {e}"
+                            ));
                         }
                     }
                 }
             }
 
-            let nonce_start =
-                gpu_ext_nonce_cursor.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
             let mut guard = gpu_qpow.lock().unwrap();
             let miner = match guard.as_mut() {
                 Some(m) => m,
-                None => return Ok(None),
+                None => return Ok((None, 0, 0.0)),
             };
+            let total = miner.nonces_per_call(count);
+            let nonce_start =
+                gpu_ext_nonce_cursor.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
             let nonce_be = qpow::build_nonce(&extranonce, nonce_start);
-            miner
-                .mine_batch(&header32, &nonce_be, &target512, count)
-                .map_err(|e| anyhow::anyhow!("qpow mine_batch: {e}"))
+            let (hit, tested) = miner
+                .mine_batch(&header32, &nonce_be, &target512, total)
+                .map_err(|e| anyhow::anyhow!("qpow mine_batch: {e:#}"))?;
+            Ok((hit, tested, combined_hashrate(miner.per_gpu_hashrates())))
         })
         .await;
         let elapsed = start.elapsed().as_secs_f64();
 
         match gpu_result {
-            Ok(Ok(Some(res))) => {
-                self.update_hashrate(stream, res.nonces_tested, elapsed)
-                    .await;
+            Ok(Ok((hit, tested, rate))) => {
+                // `rate` is set only for several independent cards.
+                if rate > 0.0 {
+                    self.update_hashrate(stream, rate as u64, 1.0).await;
+                } else {
+                    self.update_hashrate(stream, tested, elapsed).await;
+                }
+                let res = hit?;
                 let low64 = u64::from_be_bytes(res.nonce[56..64].try_into().unwrap());
                 let mut hash32 = [0u8; 32];
                 hash32.copy_from_slice(&res.hash[..32]);
@@ -1413,10 +1423,6 @@ impl MinerRuntime {
                     extranonce2,
                     ntime,
                 })
-            }
-            Ok(Ok(None)) => {
-                self.update_hashrate(stream, count, elapsed).await;
-                None
             }
             Ok(Err(e)) => {
                 warn!(stream = ?stream, error = %e, "QPoW GPU mining failed");
@@ -1995,10 +2001,15 @@ impl MinerRuntime {
                 // the last job inside a long spawn_blocking scan (unbounded
                 // at low hashrates) until the watchdog killed the process.
                 let mut conn_closed = client.conn_closed_receiver();
+                let mut budget = ShareBudget::from_env();
+                let (shares, share_rx) = tokio::sync::mpsc::channel(4 * crate::gpu::MAX_ZION_HITS);
+                let submitter = this.submit_zion_shares(&client, share_rx);
+                tokio::pin!(submitter);
 
                 loop {
                     tokio::select! {
                         _ = shutdown.changed() => break,
+                        ended = &mut submitter => return ended,
                         _ = conn_closed.changed() => {
                             return Err(MinerError::Connection(
                                 "V3 pool: connection closed".into(),
@@ -2021,12 +2032,12 @@ impl MinerRuntime {
                                 }
                                 if zion_enabled {
                                     // Mine ZION share with the current job
-                                    this.mine_v3_zion_share(&client, &bundle.zion).await
+                                    this.mine_v3_zion_share(&shares, &mut budget, &bundle.zion).await
                                 } else {
                                     // ZION disabled — just sleep briefly and let
                                     // the job-check logic below handle job rotation
                                     sleep(Duration::from_millis(500)).await;
-                                    Ok(false)
+                                    Ok(())
                                 }
                             } else {
                                 // Wait for first job
@@ -2046,22 +2057,18 @@ impl MinerRuntime {
                                 // Mine first share with the new job (or skip if ZION disabled)
                                 if zion_enabled {
                                     if let Some(bundle) = &current_bundle {
-                                        this.mine_v3_zion_share(&client, &bundle.zion).await
+                                        this.mine_v3_zion_share(&shares, &mut budget, &bundle.zion).await
                                     } else {
-                                        Ok(false)
+                                        Ok(())
                                     }
                                 } else {
-                                    Ok(false)
+                                    Ok(())
                                 }
                             }
                         } => {
                             this.mark_active(StreamId::Zion).await;
                             match result {
-                                Ok(accepted) => {
-                                    if accepted {
-                                        this.record_accepted(StreamId::Zion).await;
-                                    }
-                                }
+                                Ok(()) => {}
                                 Err(e) => {
                                     warn!(error = %e, "V3 Trinity: ZION mining error");
                                     if matches!(e, MinerError::Connection(_)) {
@@ -2563,14 +2570,16 @@ impl MinerRuntime {
         session_result
     }
 
-    /// Mine a ZION share from a V3 protocol job and submit it to the pool.
-    /// Returns Ok(true) if the share was accepted.
+    /// Mines one GPU launch (or a CPU batch without a GPU) of a V3 job and hands
+    /// the shares found to `submit_zion_shares`, so the cards never wait for the
+    /// CPU check or the pool's answer.
     #[cfg(feature = "auxpow")]
     async fn mine_v3_zion_share(
         &self,
-        client: &V3PoolClient,
+        shares: &tokio::sync::mpsc::Sender<ZionShare>,
+        budget: &mut ShareBudget,
         job: &crate::v3_pool_client::V3ZionJob,
-    ) -> Result<bool, MinerError> {
+    ) -> Result<(), MinerError> {
         let header = hex::decode(&job.header_hex)
             .map_err(|e| MinerError::Consensus(format!("V3 header decode: {e}")))?;
         let target = hex::decode(&job.target_hex)
@@ -2584,188 +2593,192 @@ impl MinerRuntime {
 
         // Advance nonce cursor — don't always scan from 0.
         // The pool sends start_nonce=0 + nonce_count=0xFFFFFFFF (full range),
-        // so we track our own cursor and advance it by batch_size each iteration.
+        // so we track our own cursor. Every card gets its own batch_size slice,
+        // of which one launch is used (`GpuMiner::mine_next`).
+        let cards = self
+            .gpu_zion
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(1, |g| g.card_count().max(1)) as u64;
+        let gpu_batch = batch_size.saturating_mul(cards);
         let start_nonce = self
             .zion_nonce_cursor
-            .fetch_add(batch_size, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(gpu_batch, std::sync::atomic::Ordering::Relaxed);
 
-        // Try GPU first, fall back to CPU.
-        //
-        // GPU closure returns:
-        //   Some(Some((nonce, hash, tested)))  — GPU ran and found a solution
-        //   Some(None)                         — GPU ran, tested full batch, no solution
-        //   None                               — no GPU or GPU error
-        // This prevents double-counting: when GPU ran but found nothing, it
-        // already tested batch_size nonces. CPU re-tests the same range, so
-        // total unique = batch_size, NOT batch_size + cpu_nonces.
+        // Hits, nonces hashed and the combined rate of independent cards (0 for
+        // one card): their results queue up, so "hashed / waited" would be wrong.
+        // `None` without a GPU or after a GPU error.
+        type GpuOutcome = (Vec<(u64, [u8; 32])>, u64, f64);
         let gpu_zion = self.gpu_zion.clone();
         let header_for_gpu = header.clone();
-        let target_for_gpu = target_bytes;
-        let t_gpu = Instant::now();
-        let gpu_result: Option<Option<(u64, [u8; 32], u64)>> = task::spawn_blocking(move || {
+        let gpu_result: Option<GpuOutcome> = task::spawn_blocking(move || {
             let mut gpu_guard = gpu_zion.lock().unwrap();
-            if let Some(ref mut gpu) = gpu_guard.as_mut() {
-                let mut header_bytes = [0u8; 80];
-                let copy_len = header_for_gpu.len().min(80);
-                header_bytes[..copy_len].copy_from_slice(&header_for_gpu[..copy_len]);
-                let mining_header = zion_core::MiningHeader::from_bytes(header_bytes);
-                let target = zion_core::V3DifficultyTarget {
-                    bytes: target_for_gpu,
-                };
-                match gpu.mine_batch(mining_header, target, start_nonce, batch_size) {
-                    Ok(result) => {
-                        let nonces_tested = result.nonces_tested;
-                        if let Some((found_nonce, found_hash, _mix)) =
-                            result.solutions.into_iter().next()
-                        {
-                            return Some(Some((found_nonce, found_hash, nonces_tested)));
-                        }
-                        // GPU ran, tested full batch, no solution found.
-                        return Some(None);
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "GPU ZION batch failed — falling back to CPU");
-                    }
+            let gpu = gpu_guard.as_mut()?;
+            let mut header_bytes = [0u8; 80];
+            let copy_len = header_for_gpu.len().min(80);
+            header_bytes[..copy_len].copy_from_slice(&header_for_gpu[..copy_len]);
+            let mining_header = zion_core::MiningHeader::from_bytes(header_bytes);
+            let target = zion_core::V3DifficultyTarget {
+                bytes: target_bytes,
+            };
+            match gpu.mine_next(mining_header, target, start_nonce, gpu_batch) {
+                Ok(result) => {
+                    let hits = result.solutions.into_iter().map(|(n, h, _mix)| (n, h));
+                    let rate = if gpu.card_count() > 1 {
+                        combined_hashrate(gpu.per_gpu_hashrates())
+                    } else {
+                        0.0
+                    };
+                    Some((hits.collect(), result.nonces_tested, rate))
+                }
+                Err(e) => {
+                    warn!(error = %e, "GPU ZION batch failed — falling back to CPU");
+                    None
                 }
             }
-            None
         })
         .await
         .map_err(|e| MinerError::Consensus(format!("gpu task join: {e}")))?;
-        let gpu_ms = t_gpu.elapsed().as_millis() as u64;
 
-        // Same ZION duty-cycle as the V3 path — yields the card to QPoW.
-        if gpu_result.is_some() {
-            let sleep_ms = zion_gpu_duty_sleep_ms(gpu_ms);
-            if sleep_ms > 0 {
-                sleep(Duration::from_millis(sleep_ms)).await;
-            }
-        }
-
-        let (nonce, hash_bytes, nonces_searched) = if let Some(Some((n, h, tested))) = gpu_result {
-            // GPU found a solution. The kernel uses an in-kernel sentinel for
-            // early-exit: once a solution is found, remaining chunks exit
-            // immediately. So the actual nonces processed is less than
-            // batch_size. Estimate based on which chunk the solution was in:
-            // chunks_processed = (solution_nonce - start_nonce) / work_size + 1
-            // actual_nonces = chunks_processed * work_size
-            // This gives stable hashrate regardless of luck.
-            let offset = n.saturating_sub(start_nonce);
-            let gpu_work_size = self
-                .gpu_zion
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|g| g.work_size())
-                .unwrap_or(8192);
-            let chunks_processed = (offset / gpu_work_size as u64) + 1;
-            let estimated_nonces = (chunks_processed * gpu_work_size as u64).min(batch_size);
-            (n, h, estimated_nonces.max(tested.min(batch_size)))
-        } else if gpu_result == Some(None) {
-            // GPU ran and tested the full batch_size but found no solution.
-            // The ekam_deeksha kernels are an exact pre-filter (top-32-bit
-            // target check, no false negatives vs the full target) — hits are
-            // still locally verified before submit. ZION_GPU_SKIP_CPU_RESCAN=1
-            // trusts the kernel and skips the defensive CPU re-scan of the
-            // whole batch, which otherwise bounds throughput to CPU speed.
-            if gpu_skip_cpu_rescan() {
-                if zion_iter_debug() {
-                    info!(
-                        gpu_ms,
-                        iter_ms = t_start.elapsed().as_millis() as u64,
-                        batch_size,
-                        "v3 zion iter (skip-rescan)"
-                    );
+        let (mut hits, hashed, elapsed) = match gpu_result {
+            // No CPU re-scan after an empty launch: the kernels pre-filter on the
+            // top 32 bits of the target and cannot miss a share.
+            Some((hits, hashed, rate)) => {
+                let gpu_time = t_start.elapsed();
+                if rate > 0.0 {
+                    self.update_hashrate(StreamId::Zion, rate as u64, 1.0).await;
+                    (hits, hashed, hashed as f64 / rate)
+                } else {
+                    // ZION duty-cycle: yields the card to QPoW. Independent cards
+                    // rest one by one inside `mine_next`.
+                    let rest = zion_gpu_duty_sleep_ms(gpu_time.as_millis() as u64);
+                    if cards == 1 && rest > 0 {
+                        sleep(Duration::from_millis(rest)).await;
+                    }
+                    let elapsed = t_start.elapsed().as_secs_f64();
+                    self.update_hashrate(StreamId::Zion, hashed, elapsed).await;
+                    (hits, hashed, elapsed)
                 }
-                let elapsed = t_start.elapsed().as_secs_f64();
-                self.update_hashrate(StreamId::Zion, batch_size, elapsed)
-                    .await;
-                return Ok(false);
             }
-            // CPU re-tests the same [start_nonce, start_nonce + batch_size) range.
-            // Total work = batch_size (GPU) + cpu_tested (CPU re-test).
-            let threads = self.config.miner_threads.max(1);
-            let header_cpu = header.clone();
-            let target_cpu = target_bytes;
-            let (result, cpu_tested) = task::spawn_blocking(move || {
-                parallel_zion_find_nonce(&header_cpu, &target_cpu, start_nonce, batch_size, threads)
-            })
-            .await
-            .map_err(|e| MinerError::Consensus(format!("cpu join: {e}")))?;
-            let (n, h) = result.ok_or(MinerError::NoAuxPoWSolution)?;
-            (n, h.0, batch_size + cpu_tested)
-        } else {
-            // No GPU available — CPU is the only miner.
-            // parallel_zion_find_nonce returns the real number of nonces
-            // evaluated across all workers (including cancelled progress),
-            // which keeps the reported hashrate honest on early-exit hits.
-            let threads = self.config.miner_threads.max(1);
-            let header_cpu = header.clone();
-            let target_cpu = target_bytes;
-            let (result, cpu_tested) = task::spawn_blocking(move || {
-                parallel_zion_find_nonce(&header_cpu, &target_cpu, start_nonce, batch_size, threads)
-            })
-            .await
-            .map_err(|e| MinerError::Consensus(format!("cpu join: {e}")))?;
-            let (n, h) = result.ok_or(MinerError::NoAuxPoWSolution)?;
-            (n, h.0, cpu_tested)
+            // The CPU is the only miner. `parallel_zion_find_nonce` returns the
+            // number of nonces really evaluated by all workers.
+            None => {
+                let threads = self.config.miner_threads.max(1);
+                let header_cpu = header.clone();
+                let (result, hashed) = task::spawn_blocking(move || {
+                    parallel_zion_find_nonce(
+                        &header_cpu,
+                        &target_bytes,
+                        start_nonce,
+                        batch_size,
+                        threads,
+                    )
+                })
+                .await
+                .map_err(|e| MinerError::Consensus(format!("cpu join: {e}")))?;
+                let (nonce, hash) = result.ok_or(MinerError::NoAuxPoWSolution)?;
+                let elapsed = t_start.elapsed().as_secs_f64();
+                self.update_hashrate(StreamId::Zion, hashed, elapsed).await;
+                (vec![(nonce, hash.0)], hashed, elapsed)
+            }
         };
 
-        let elapsed = t_start.elapsed().as_secs_f64();
-        self.update_hashrate(StreamId::Zion, nonces_searched, elapsed)
-            .await;
-
-        let hash_hex = hex::encode(hash_bytes);
-        let elapsed_ms = (elapsed * 1000.0) as u64;
-
-        // Verify locally with the same EkamDeeksha reference the pool uses.
-        // GPU kernels can produce false positives under VRAM pressure or
-        // concurrent execution; skip submission if local verification fails.
-        let local_ok =
-            zion_cosmic_harmony::EkamDeeksha::new().verify(&header, nonce, &target_bytes);
-        tracing::debug!(
-            job = job.job_id,
-            height = job.height,
-            nonce,
-            local_verify = local_ok,
-            "ZION share candidate"
-        );
-        if !local_ok {
-            warn!(
-                job = job.job_id,
+        // Lowest hashes first: when the pool's share limit does not take all of
+        // them, a possible block must not be among the dropped ones.
+        hits.sort_unstable_by_key(|&(_, hash)| hash);
+        let found = hits.len().max(1) as u64;
+        for (nonce, hash) in hits {
+            if !budget.take(is_low_hash(&hash, &target_bytes)) {
+                break;
+            }
+            let share = ZionShare {
+                job: job.clone(),
+                header: header.clone(),
+                target: target_bytes,
                 nonce,
-                "V3 Trinity: ZION share failed local verification — skipping submit (GPU false positive)"
-            );
-            return Ok(false);
+                hash,
+                hashed: hashed / found,
+                elapsed_ms: (elapsed * 1000.0 / found as f64) as u64,
+            };
+            use tokio::sync::mpsc::error::TrySendError;
+            match shares.try_send(share) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => break,
+                Err(TrySendError::Closed(_)) => {
+                    return Err(MinerError::Connection("V3 share submitter stopped".into()));
+                }
+            }
         }
+        Ok(())
+    }
 
-        // Only skip work that is genuinely past the protocol TTL. The pool
-        // retains ~256 recent job entries and validates a share against the
-        // job it was mined for, so a superseded job_id is still accepted —
-        // job ids rotate with every external-stream refresh (~5s), and
-        // skipping on id alone starved the submit path into watchdog kills.
-        if job.received_at.elapsed() > ZION_JOB_MAX_AGE {
-            tracing::debug!(
-                job = job.job_id,
-                nonce,
-                "V3 Trinity: ZION share for expired job — skipping submit"
-            );
-            return Ok(false);
-        }
+    /// Checks shares on the CPU and submits them one at a time, in order.
+    /// Ends with an error when the pool connection is gone.
+    #[cfg(feature = "auxpow")]
+    async fn submit_zion_shares(
+        &self,
+        client: &V3PoolClient,
+        mut shares: tokio::sync::mpsc::Receiver<ZionShare>,
+    ) -> Result<(), MinerError> {
+        while let Some(share) = shares.recv().await {
+            let (job, nonce) = (&share.job, share.nonce);
+            // Only skip work that is genuinely past the protocol TTL. The pool
+            // retains ~256 recent job entries and validates a share against the
+            // job it was mined for, so a superseded job_id is still accepted —
+            // job ids rotate with every external-stream refresh (~5s), and
+            // skipping on id alone starved the submit path into watchdog kills.
+            if job.received_at.elapsed() > ZION_JOB_MAX_AGE {
+                tracing::debug!(
+                    job = job.job_id,
+                    nonce,
+                    "ZION share for expired job — skipped"
+                );
+                continue;
+            }
 
-        let result = client
-            .submit_zion_share(
-                job.job_id,
-                nonce,
-                &hash_hex,
-                None,
-                nonces_searched,
-                elapsed_ms,
-            )
+            // Verify locally with the same EkamDeeksha reference the pool uses.
+            // GPU kernels can produce false positives under VRAM pressure or
+            // concurrent execution; skip submission if local verification fails.
+            let (header, target) = (share.header, share.target);
+            let local_ok = task::spawn_blocking(move || {
+                zion_cosmic_harmony::EkamDeeksha::new().verify(&header, nonce, &target)
+            })
             .await
-            .map_err(|e| MinerError::Connection(format!("V3 submit: {e}")))?;
+            .map_err(|e| MinerError::Consensus(format!("share check join: {e}")))?;
+            if !local_ok {
+                warn!(
+                    job = job.job_id,
+                    nonce,
+                    "V3 Trinity: ZION share failed local verification — skipping submit (GPU false positive)"
+                );
+                continue;
+            }
 
-        if result.accepted {
+            let result = client
+                .submit_zion_share(
+                    job.job_id,
+                    nonce,
+                    &hex::encode(share.hash),
+                    None,
+                    share.hashed,
+                    share.elapsed_ms,
+                )
+                .await
+                .map_err(|e| MinerError::Connection(format!("V3 submit: {e}")))?;
+
+            if !result.accepted {
+                warn!(
+                    job = job.job_id,
+                    nonce,
+                    height = job.height,
+                    status = %result.status,
+                    "V3 Trinity: ZION share rejected"
+                );
+                self.record_rejected(StreamId::Zion).await;
+                continue;
+            }
+            self.record_accepted(StreamId::Zion).await;
             info!(
                 job = job.job_id,
                 nonce,
@@ -2785,18 +2798,8 @@ impl MinerRuntime {
                     bh
                 );
             }
-        } else {
-            warn!(
-                job = job.job_id,
-                nonce,
-                height = job.height,
-                status = %result.status,
-                "V3 Trinity: ZION share rejected"
-            );
-            self.record_rejected(StreamId::Zion).await;
         }
-
-        Ok(result.accepted)
+        Ok(())
     }
 
     #[cfg(feature = "auxpow")]
@@ -3675,7 +3678,7 @@ impl MinerRuntime {
 /// return how long to sleep so the ZION stream occupies ~duty% of the card.
 /// ZION_GPU_TIME_DUTY_PCT=100 (default) → no sleep; 30 → ZION gets ~30% of
 /// GPU time and the external (QPoW) stream gets the rest.
-fn zion_gpu_duty_sleep_ms(gpu_ms: u64) -> u64 {
+pub(crate) fn zion_gpu_duty_sleep_ms(gpu_ms: u64) -> u64 {
     let duty = std::env::var("ZION_GPU_TIME_DUTY_PCT")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -3685,6 +3688,77 @@ fn zion_gpu_duty_sleep_ms(gpu_ms: u64) -> u64 {
         return 0;
     }
     gpu_ms.saturating_mul(100 - duty) / duty
+}
+
+/// A ZION share waiting for the CPU check and the pool's answer.
+#[cfg(feature = "auxpow")]
+struct ZionShare {
+    job: crate::v3_pool_client::V3ZionJob,
+    header: Vec<u8>,
+    target: [u8; 32],
+    nonce: u64,
+    hash: [u8; 32],
+    hashed: u64,
+    elapsed_ms: u64,
+}
+
+/// Keeps the submit rate under the pool's per-connection share limit (10/s by
+/// default, `ZION_POOL_SHARE_RATE_PER_SEC`). The last `RESERVE` shares are kept
+/// for unusually low hashes, the only ones that can be a block.
+struct ShareBudget {
+    per_sec: f64,
+    available: f64,
+    updated: Instant,
+}
+
+impl ShareBudget {
+    const RESERVE: f64 = 3.0;
+
+    fn from_env() -> Self {
+        let per_sec = std::env::var("ZION_MAX_SHARES_PER_SEC")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .unwrap_or(9.0);
+        Self::new(per_sec)
+    }
+
+    fn new(per_sec: f64) -> Self {
+        Self {
+            per_sec,
+            available: per_sec,
+            updated: Instant::now(),
+        }
+    }
+
+    fn take(&mut self, low_hash: bool) -> bool {
+        let now = Instant::now();
+        let refill = now.duration_since(self.updated).as_secs_f64() * self.per_sec;
+        self.available = (self.available + refill).min(self.per_sec);
+        self.updated = now;
+        // Never ask for more than the whole budget holds.
+        let keep = if low_hash {
+            0.0
+        } else {
+            Self::RESERVE.min(self.per_sec - 1.0)
+        };
+        if self.available < keep + 1.0 {
+            return false;
+        }
+        self.available -= 1.0;
+        true
+    }
+}
+
+/// At least 16 times harder than the share target.
+fn is_low_hash(hash: &[u8; 32], target: &[u8; 32]) -> bool {
+    let top = |b: &[u8; 32]| u64::from_be_bytes(b[..8].try_into().expect("8 bytes"));
+    top(hash) <= top(target) / 16
+}
+
+/// Sum of the per-card rates; 0 for a single-card miner.
+fn combined_hashrate(cards: Option<Vec<(String, f64)>>) -> f64 {
+    cards.map_or(0.0, |c| c.iter().map(|(_, hps)| hps).sum())
 }
 
 fn gpu_skip_cpu_rescan() -> bool {
@@ -3707,6 +3781,104 @@ fn parse_gpu_backend(s: &str) -> GpuBackendKind {
         "cpu" => GpuBackendKind::Cpu,
         _ => GpuBackendKind::Auto,
     }
+}
+
+/// QPoW on the cards allowed by `ZION_GPU_DEVICES`, each on its best backend.
+/// `None` when this path does not apply and the single-backend one decides.
+#[cfg(all(feature = "auxpow", feature = "gpu-cuda", feature = "gpu-opencl"))]
+fn create_qpow_on_selected_cards(
+    backend: GpuBackendKind,
+    work_size: usize,
+    gpu_zion: &Arc<std::sync::Mutex<Option<Box<dyn GpuMiner>>>>,
+    gpu_ext: &Arc<std::sync::Mutex<Option<Box<dyn GpuMiner>>>>,
+) -> Option<anyhow::Result<crate::gpu::QpowGpuMiner>> {
+    use crate::gpu::QpowGpuMiner;
+    use cudarc::driver::CudaDevice;
+
+    let filter = crate::gpu::gpu_device_filter();
+    if filter.is_empty() && crate::gpu::ext_gpu_reserve_enabled() {
+        return None; // one reserved card, as before
+    }
+    let gpus = crate::gpu::enumerate_opencl_gpu_devices();
+    if !gpus.iter().any(|g| g.is_nvidia()) {
+        return None; // NVIDIA without OpenCL: only CUDA ordinals exist
+    }
+    let shared = [gpu_zion, gpu_ext].into_iter().find_map(|slot| {
+        let guard = slot.lock().unwrap();
+        guard.as_ref().and_then(|m| m.shared_cuda_device())
+    });
+    let cuda_names: Vec<String> = (0..CudaDevice::count().unwrap_or(0).max(0) as usize)
+        .map(|i| {
+            cudarc::driver::result::device::get(i as i32)
+                .and_then(cudarc::driver::result::device::get_name)
+                .unwrap_or_default()
+        })
+        .collect();
+    let named: Vec<(String, bool)> = gpus
+        .iter()
+        .map(|g| (g.name.clone(), g.is_nvidia()))
+        .collect();
+    let ordinals = crate::gpu::cuda_ordinals(&named, &cuda_names);
+
+    let mut miners = Vec::new();
+    for (gpu, ordinal) in gpus.iter().zip(ordinals) {
+        if !crate::gpu::device_matches_filter(&gpu.name, gpu.global_idx, &filter) {
+            continue;
+        }
+        if let Some(ordinal) = ordinal {
+            let on_cuda = match &shared {
+                // A second context on the same card can deadlock.
+                Some(dev) if dev.ordinal() == ordinal => Ok(dev.clone()),
+                _ => CudaDevice::new(ordinal).map_err(|e| anyhow::anyhow!("CUDA init: {e}")),
+            }
+            .and_then(|dev| crate::gpu::qpow_cuda::QpowCudaMiner::new_with_device(work_size, dev));
+            match on_cuda {
+                Ok(m) => {
+                    miners.push(QpowGpuMiner::Cuda(m));
+                    continue;
+                }
+                Err(e) => {
+                    crate::ext_warn!("gpu_qpow_cuda device=\"{}\" failed: {e:#}", gpu.name);
+                }
+            }
+        }
+        if matches!(backend, GpuBackendKind::Cuda) {
+            continue;
+        }
+        match with_ocl_device(&gpu.name, || {
+            crate::gpu::qpow_opencl::QpowOpenclMiner::new(work_size)
+        }) {
+            Ok(m) => miners.push(QpowGpuMiner::OpenCl(m)),
+            Err(e) => {
+                crate::ext_warn!("gpu_qpow_opencl device=\"{}\" failed: {e:#}", gpu.name);
+            }
+        }
+    }
+    Some(match miners.len() {
+        0 => Err(anyhow::anyhow!(
+            "no usable GPU for QPoW (backend={backend:?}, ZION_GPU_DEVICES={filter:?})"
+        )),
+        1 => Ok(miners.remove(0)),
+        _ => Ok(QpowGpuMiner::multi(miners)),
+    })
+}
+
+/// Runs `init` with the OpenCL picker pinned to `name`, then restores the env.
+#[cfg(all(feature = "auxpow", feature = "gpu-cuda", feature = "gpu-opencl"))]
+fn with_ocl_device<T>(name: &str, init: impl FnOnce() -> T) -> T {
+    const NAME: &str = "ZION_OCL_DEVICE_NAME";
+    const IDX: &str = "ZION_OCL_DEVICE_IDX";
+    let saved = [NAME, IDX].map(|key| (key, std::env::var(key).ok()));
+    std::env::set_var(NAME, name);
+    std::env::remove_var(IDX);
+    let result = init();
+    for (key, value) in saved {
+        match value {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+    }
+    result
 }
 
 /// Construct the dedicated QPoW GPU miner for the configured backend.
@@ -3761,8 +3933,25 @@ fn create_qpow_gpu_miner(
             }
         }
     }
+    // Several cards, possibly of different makes: NVIDIA runs on CUDA, the rest
+    // on OpenCL, and `ZION_GPU_DEVICES` means the same index for both.
+    #[cfg(all(feature = "gpu-cuda", feature = "gpu-opencl"))]
+    if matches!(backend, GpuBackendKind::Cuda | GpuBackendKind::Auto)
+        && crate::gpu::cuda_runtime_available()
+    {
+        if let Some(result) = create_qpow_on_selected_cards(backend, work_size, gpu_zion, gpu_ext) {
+            return result;
+        }
+    }
+    // Under `auto` a machine without usable CUDA (AMD/Intel, or NVIDIA without
+    // the CUDA toolkit's nvrtc) must fall through to OpenCL, not fail here.
     #[cfg(feature = "gpu-cuda")]
-    if matches!(backend, GpuBackendKind::Cuda | GpuBackendKind::Auto) {
+    if matches!(backend, GpuBackendKind::Cuda)
+        || (matches!(backend, GpuBackendKind::Auto) && crate::gpu::cuda_runtime_available())
+    {
+        if !crate::gpu::cuda_runtime_available() {
+            anyhow::bail!("CUDA is not available (NVIDIA driver or nvrtc library missing)");
+        }
         let shared_dev = {
             gpu_zion
                 .lock()
@@ -4749,5 +4938,40 @@ mod tests {
         .await
         .expect("session must return on pool disconnect, not hang");
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod share_budget_tests {
+    use super::*;
+
+    #[test]
+    fn budget_keeps_a_reserve_for_low_hashes() {
+        let mut budget = ShareBudget::new(9.0);
+        let normal = (0..50).filter(|_| budget.take(false)).count();
+        assert_eq!(normal, 6, "three shares stay reserved");
+        let low = (0..50).filter(|_| budget.take(true)).count();
+        assert_eq!(low, 3);
+        budget.updated -= Duration::from_secs(10);
+        assert!(budget.take(false), "refilled");
+        assert!(budget.available <= 9.0);
+    }
+
+    #[test]
+    fn smallest_budget_still_submits() {
+        let mut budget = ShareBudget::new(1.0);
+        assert!(budget.take(false));
+        assert!(!budget.take(true));
+    }
+
+    #[test]
+    fn low_hash_is_sixteen_times_harder() {
+        let mut target = [0u8; 32];
+        target[2] = 0x10;
+        let mut hash = [0u8; 32];
+        hash[2] = 0x01;
+        assert!(is_low_hash(&hash, &target));
+        hash[2] = 0x02;
+        assert!(!is_low_hash(&hash, &target));
     }
 }

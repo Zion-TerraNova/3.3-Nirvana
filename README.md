@@ -48,7 +48,8 @@ Ve veřejném exportu je výchozí bootstrap fallback upraven na aktuální veř
 Vyžaduje **Node >= 22.13.0** a Rust.
 
 ```bash
-npm install
+npm --prefix clients/desktop ci
+npm ci --ignore-scripts -w @zion/sdk
 npm run verify:desktop          # typecheck + unit testy + esbuild bundle
 
 # Sestavení nativních binárek do resources/ (vyplní BUILD-INFO.txt se shodným build_id):
@@ -61,8 +62,11 @@ ZION_MAC_ARCH=arm64 npm run dist:mac          # macOS Apple Silicon VIP DMG+ZIP
 # Linux (na Linux hostu):     npm run dist:public:linux / npm run dist:linux
 ```
 
-Pro SRBMiner sidecar v desktopu: `cd clients/desktop && npm run srb` (stáhne SRBMiner lokálně do `resources/` — binárky třetích stran nejsou v gitu).
+SRBMiner není součástí zdrojáků ani balíčků. Kdo ho chce použít, stáhne si ho od autora a přidá: `cd clients/desktop && npm run srb -- --src <rozbalený adresář>`.
+
+Linux balíčky pro vydání stavíme na Ubuntu 22.04 (glibc 2.35). Postup je v `.github/workflows/desktop-release.yml`.
 
 ## 4. Licence a bezpečnost
-- Licence **MIT** (viz `LICENSE`).
+- Vlastní kód je pod licencí **MIT** (viz `LICENSE`).
+- Kód třetích stran má licenci uvedenou v hlavičkách souborů. Pod **GPL** jsou Verthash kernely `V31/L1/miner/csrc/opencl/verthash_kernel.cl` a `sha3_512_*.cl`, `V31/L1/miner/csrc/opencl/ghostrider_ref/cryptonight.cl` a `V31/L1/native-ffi/csrc/ghostrider/real/sph/sha2.c`.
 - Nikdy necommitujte `.env` soubory, privátní klíče ani seed phrases. Testovací vektory v testech slouží jen k ověření determinismu.

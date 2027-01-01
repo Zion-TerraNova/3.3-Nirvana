@@ -1,9 +1,11 @@
 {
   "name": "zion-nirvana-public",
-  "version": "3.3.9",
+  "version": "3.3.10",
   "private": true,
   "description": "ZION TerraNova 3.3 public source export (L1 V31, miner, pool, desktop client)",
-  "workspaces": ["packages/sdk", "packages/protocol", "clients/desktop"],
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "test:resources": "node --test scripts/ops/prepare-desktop-resources.test.mjs",
     "typecheck:desktop": "npm --prefix clients/desktop run typecheck",

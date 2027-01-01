@@ -1300,6 +1300,17 @@ mod tests {
         assert!(dispatch_hash("unknown_algo", b"header", 0, 0).is_err());
     }
 
+    /// Pins VerusHash 2.3 (mandatory on Verus since 2026-12-04). The miner kept
+    /// computing 2.2 for weeks and every share was rejected upstream; the value
+    /// comes from the build whose shares the live pool accepted on 2027-01-01.
+    #[cfg(feature = "native-verushash")]
+    #[test]
+    fn verushash_is_version_2_3() {
+        zion_native_ffi::verushash::init();
+        let header: Vec<u8> = (0..VERUS_HEADER_SIZE).map(|i| (i % 251) as u8).collect();
+        assert_eq!(hex::encode(hash_verushash_header(&header)), "14f5647e4bdc5275604b1d837d009f889370d0c51a83008409e397c2b4dc30db");
+    }
+
     #[test]
     #[cfg(feature = "native-verushash")]
     fn mine_verushash_finds_share_and_solution_verifies() {

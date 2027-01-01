@@ -231,7 +231,8 @@ struct Args {
 
     /// Restrict mining to the given GPU devices — comma-separated global
     /// device indices or name substrings (e.g. `--gpu-id 0,2` or
-    /// `--gpu-id vega`). Maps to `ZION_GPU_DEVICES`; the same cap applies
+    /// `--gpu-id vega`). Indices are those of `--print-hardware-json`, for
+    /// NVIDIA cards too. Maps to `ZION_GPU_DEVICES`; the same cap applies
     /// to every GPU stream (ZION, primary, dual). SRBMiner-compatible flag.
     #[arg(long, value_name = "LIST")]
     gpu_id: Option<String>,
