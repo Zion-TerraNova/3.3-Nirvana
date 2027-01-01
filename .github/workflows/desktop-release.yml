@@ -86,7 +86,12 @@ jobs:
     if: github.event_name == 'push' || inputs.build_linux == true
     runs-on: ubuntu-22.04 # glibc 2.35: Ubuntu 22.04+, Debian 12+
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out this commit
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          git clone --quiet --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git checkout --quiet "$GITHUB_SHA"
 
       - uses: actions/setup-node@v4
         with:
@@ -152,7 +157,12 @@ jobs:
     if: github.event_name == 'push' || inputs.build_windows == true
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out this commit
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          git clone --quiet --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git checkout --quiet "$GITHUB_SHA"
 
       - uses: actions/setup-node@v4
         with:
@@ -257,7 +267,12 @@ jobs:
     env:
       ZION_RELEASE_DIR: 'release-local-vip'
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out this commit
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          git clone --quiet --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git checkout --quiet "$GITHUB_SHA"
 
       - uses: actions/setup-node@v4
         with:
@@ -338,7 +353,12 @@ jobs:
     if: github.event_name == 'push' || inputs.build_macos == true
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out this commit
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          git clone --quiet --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git checkout --quiet "$GITHUB_SHA"
 
       - uses: actions/setup-node@v4
         with:
@@ -404,7 +424,12 @@ jobs:
     if: github.event_name == 'push' || inputs.build_macos_x64 == true
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out this commit
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          git clone --quiet --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git checkout --quiet "$GITHUB_SHA"
 
       - uses: actions/setup-node@v4
         with:
@@ -476,7 +501,12 @@ jobs:
       ZION_RELEASE_DIR: 'release-local-vip'
       ZION_DESKTOP_EDITION: vip
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out this commit
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          git clone --quiet --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git checkout --quiet "$GITHUB_SHA"
       - uses: actions/setup-node@v4
         with:
           node-version: 22.13.0
@@ -529,7 +559,12 @@ jobs:
       ZION_DESKTOP_EDITION: vip
       ZION_MAC_ARCH: arm64
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out this commit
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          git clone --quiet --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git checkout --quiet "$GITHUB_SHA"
       - uses: actions/setup-node@v4
         with:
           node-version: 22.13.0
@@ -578,7 +613,12 @@ jobs:
       ZION_DESKTOP_EDITION: vip
       ZION_MAC_ARCH: x64
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out this commit
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          git clone --quiet --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git checkout --quiet "$GITHUB_SHA"
       - uses: actions/setup-node@v4
         with:
           node-version: 22.13.0
@@ -632,7 +672,12 @@ jobs:
       contains(needs.*.result, 'success')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out this commit
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          git clone --quiet --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git checkout --quiet "$GITHUB_SHA"
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
