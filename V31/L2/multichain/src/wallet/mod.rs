@@ -425,7 +425,7 @@ mod tests {
     use super::*;
 
     const TEST_MNEMONIC: &str =
-        "fire evolve buddy tenant talent favorite ankle stem regret myth dream fresh";
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     #[test]
     fn generates_and_round_trips_phrase() {
@@ -485,7 +485,7 @@ mod tests {
     fn evm_address_is_deterministic_for_known_mnemonic() {
         let keyring = Keyring::from_mnemonic(TEST_MNEMONIC).unwrap();
         let addr = keyring.address(ChainId::Ethereum, 0, 2).unwrap();
-        let expected = "0x1D86AD5eBb2380dAdEAF52f61f4F428C485460E9";
+        let expected = "0xb6716976A3ebe8D39aCEB04372f22Ff8e6802D7A";
         assert_eq!(addr.encoded.to_lowercase(), expected.to_lowercase());
     }
 

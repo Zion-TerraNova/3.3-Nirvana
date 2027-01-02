@@ -746,9 +746,18 @@ mod tests {
 
     #[test]
     fn normalize_pool_addr_strips_tcp_scheme_and_rejects_tls() {
-        assert_eq!(normalize_v3_pool_addr("stratum.zionterranova.com:8444").unwrap(), "stratum.zionterranova.com:8444");
-        assert_eq!(normalize_v3_pool_addr("stratum+tcp://pool.example:8444/").unwrap(), "pool.example:8444");
-        assert_eq!(normalize_v3_pool_addr("STRATUM://pool.example:8444").unwrap(), "pool.example:8444");
+        assert_eq!(
+            normalize_v3_pool_addr("stratum.zionterranova.com:8444").unwrap(),
+            "stratum.zionterranova.com:8444"
+        );
+        assert_eq!(
+            normalize_v3_pool_addr("stratum+tcp://pool.example:8444/").unwrap(),
+            "pool.example:8444"
+        );
+        assert_eq!(
+            normalize_v3_pool_addr("STRATUM://pool.example:8444").unwrap(),
+            "pool.example:8444"
+        );
         assert!(normalize_v3_pool_addr("stratum+ssl://pool.example:8445").is_err());
         assert!(normalize_v3_pool_addr("ssl://pool.example:8445").is_err());
         assert!(normalize_v3_pool_addr("").is_err());

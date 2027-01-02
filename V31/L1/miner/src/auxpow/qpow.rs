@@ -99,13 +99,13 @@ pub fn mining_midstate(
     assert_eq!(nonce_high_be.len(), 32, "nonce high half must be 32 bytes");
     let mut state = [Goldilocks::ZERO; SPONGE_WIDTH];
 
-    for (i, chunk) in header.chunks_exact(4).enumerate() {
-        state[i] += Goldilocks::from_u64(u32::from_le_bytes(chunk.try_into().unwrap()) as u64);
+    for (i, chunk) in header.as_chunks::<4>().0.iter().enumerate() {
+        state[i] += Goldilocks::from_u64(u32::from_le_bytes(*chunk) as u64);
     }
     permute_full(&mut state);
 
-    for (i, chunk) in nonce_high_be.chunks_exact(4).enumerate() {
-        state[i] += Goldilocks::from_u64(u32::from_le_bytes(chunk.try_into().unwrap()) as u64);
+    for (i, chunk) in nonce_high_be.as_chunks::<4>().0.iter().enumerate() {
+        state[i] += Goldilocks::from_u64(u32::from_le_bytes(*chunk) as u64);
     }
     permute_full(&mut state);
 
@@ -123,8 +123,8 @@ pub fn mining_prestate_low64(
 ) -> [u64; SPONGE_WIDTH] {
     let mut state = mining_midstate(header, &nonce_be[..32]).map(Goldilocks::from_u64);
 
-    for (i, chunk) in nonce_be[32..56].chunks_exact(4).enumerate() {
-        state[i] += Goldilocks::from_u64(u32::from_le_bytes(chunk.try_into().unwrap()) as u64);
+    for (i, chunk) in nonce_be[32..56].as_chunks::<4>().0.iter().enumerate() {
+        state[i] += Goldilocks::from_u64(u32::from_le_bytes(*chunk) as u64);
     }
     external_linear_layer(&mut state);
     for (slot, &constant) in state.iter_mut().zip(INITIAL_EXTERNAL_CONSTANTS[0].iter()) {
@@ -246,8 +246,8 @@ fn internal_round(state: &mut [Goldilocks; SPONGE_WIDTH], rc: u64) {
 
 #[inline]
 fn external_linear_layer(state: &mut [Goldilocks; SPONGE_WIDTH]) {
-    for chunk in state.chunks_exact_mut(4) {
-        apply_mat4(chunk.try_into().expect("4-lane chunk"));
+    for chunk in state.as_chunks_mut::<4>().0 {
+        apply_mat4(chunk);
     }
     let sums: [Goldilocks; 4] =
         core::array::from_fn(|k| (0..SPONGE_WIDTH).step_by(4).map(|j| state[j + k]).sum());

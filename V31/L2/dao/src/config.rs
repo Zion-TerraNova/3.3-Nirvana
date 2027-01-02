@@ -55,6 +55,27 @@ pub struct DaoConfig {
     /// allowed. Production must keep this `false` (fail closed).
     #[serde(default)]
     pub allow_open_api: bool,
+    /// Addresses whose ZION carries no voting weight, directly or through a
+    /// delegate: premine, treasury and service wallets. Empty = everyone votes.
+    /// In the TOML file this key must come before the first `[[guardians]]`.
+    #[serde(default)]
+    pub excluded_voters: Vec<String>,
+    /// Flowers a citizen must hold to submit a petition (default 100 ZION).
+    /// Being a citizen, supporting and electing need no balance.
+    #[serde(default = "default_petition_min_balance")]
+    pub petition_min_balance: u64,
+    /// Citizens, author included, who must support a petition.
+    #[serde(default = "default_petition_support_needed")]
+    pub petition_support_needed: u32,
+    /// How long a petition collects support.
+    #[serde(default = "default_petition_days")]
+    pub petition_days: u32,
+    /// Open petitions one citizen may have at a time.
+    #[serde(default = "default_max_open_petitions")]
+    pub max_open_petitions: u32,
+    /// Assembly elections; see `election.rs`.
+    #[serde(default)]
+    pub elections: crate::election::ElectionRules,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +116,22 @@ fn default_max_active_per_proposer() -> u32 {
     5
 }
 
+fn default_petition_min_balance() -> u64 {
+    100 * crate::types::FLOWERS_PER_ZION
+}
+
+fn default_petition_support_needed() -> u32 {
+    5
+}
+
+fn default_petition_days() -> u32 {
+    30
+}
+
+fn default_max_open_petitions() -> u32 {
+    3
+}
+
 fn default_api_write_rpm() -> u32 {
     60
 }
@@ -133,11 +170,22 @@ impl Default for DaoConfig {
             api_write_rpm: default_api_write_rpm(),
             allow_unconfigured_guardians: false,
             allow_open_api: false,
+            excluded_voters: vec![],
+            petition_min_balance: default_petition_min_balance(),
+            petition_support_needed: default_petition_support_needed(),
+            petition_days: default_petition_days(),
+            max_open_petitions: default_max_open_petitions(),
+            elections: Default::default(),
         }
     }
 }
 
 impl DaoConfig {
+    /// True when the address is configured to carry no voting weight.
+    pub fn is_excluded_voter(&self, address: &str) -> bool {
+        self.excluded_voters.iter().any(|a| a.trim() == address)
+    }
+
     pub fn load(file_path: Option<&str>) -> Self {
         let mut cfg = Self::default();
 

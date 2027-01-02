@@ -2948,6 +2948,8 @@ async fn get_solvency_status(
 }
 
 #[cfg(test)]
+// Zámek přes `await` drží testy záměrně: sdílejí proměnné prostředí.
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
 

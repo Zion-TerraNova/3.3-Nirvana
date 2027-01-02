@@ -29,7 +29,7 @@ use crate::voting::Vote;
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub struct DaoDb {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 /// A persisted treasury multisig operation.
@@ -247,6 +247,12 @@ impl DaoDb {
             )
             .map_err(|e| DaoError::Internal(e.to_string()))?;
 
+        self.conn
+            .execute_batch(crate::community::SCHEMA)
+            .and_then(|()| self.conn.execute_batch(crate::election::SCHEMA))
+            .and_then(|()| self.conn.execute_batch(crate::assembly::SCHEMA))
+            .map_err(|e| DaoError::Internal(e.to_string()))?;
+
         // Migration: add any columns that may be missing in older DBs.
         self.ensure_columns(
             "proposals",
@@ -259,6 +265,7 @@ impl DaoDb {
                 ("execution_tx", "TEXT"),
             ],
         )?;
+        self.ensure_columns("dao_elections", &[("recall", "INTEGER NOT NULL DEFAULT 0")])?;
         self.ensure_columns(
             "treasury_ops",
             &[

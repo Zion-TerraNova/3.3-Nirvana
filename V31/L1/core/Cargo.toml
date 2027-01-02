@@ -133,7 +133,6 @@ zion-cosmic-harmony = { workspace = true }
 zion-cosmic-harmony-v3 = { path = "../archive/cosmic-harmony-v3", optional = true }
 
 anyhow = { workspace = true }
-async-trait = { workspace = true }
 bip39 = "2"
 blake3 = { workspace = true }
 chrono = { workspace = true }

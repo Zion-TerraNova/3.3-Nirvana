@@ -287,9 +287,13 @@ fn player_address_from_path(path: &str) -> Option<&str> {
         && parts.get(3) == Some(&"oasis")
         && parts.get(4) == Some(&"player")
     {
-        parts
-            .get(5)
-            .and_then(|s| if is_player_address_shape(s) { Some(*s) } else { None })
+        parts.get(5).and_then(|s| {
+            if is_player_address_shape(s) {
+                Some(*s)
+            } else {
+                None
+            }
+        })
     } else {
         None
     }
@@ -682,8 +686,7 @@ mod tests {
     fn test_zis_identity_supports_qzion_linked_and_player_path() {
         use crate::zis_auth::ZisLinkedAddress;
 
-        const QZION: &str =
-            "zpq1m6585j6k5v93j378v7vrfec8jce97rqsge6cxg5fc36pg6y0skx0f70tmudurj";
+        const QZION: &str = "zpq1m6585j6k5v93j378v7vrfec8jce97rqsge6cxg5fc36pg6y0skx0f70tmudurj";
         let mut user = test_zis_user();
         user.linked_addresses.push(ZisLinkedAddress {
             id: "link-qzion".into(),

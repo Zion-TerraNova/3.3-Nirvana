@@ -1497,30 +1497,18 @@ mod tests {
 
     #[test]
     fn role_activation_height_switches_human_and_issobella_addresses() {
-        let new_human = Address::new(
-            zion_l1_types::ChainId::ZionL1,
-            vec![],
-            "zpq1m65newhuman",
-        )
-        .unwrap();
+        let new_human =
+            Address::new(zion_l1_types::ChainId::ZionL1, vec![], "zpq1m65newhuman").unwrap();
         let new_issobella = Address::new(
             zion_l1_types::ChainId::ZionL1,
             vec![],
             "zpq1m65newissobella",
         )
         .unwrap();
-        let old_human = Address::new(
-            zion_l1_types::ChainId::ZionL1,
-            vec![],
-            "zion1oldhuman",
-        )
-        .unwrap();
-        let old_issobella = Address::new(
-            zion_l1_types::ChainId::ZionL1,
-            vec![],
-            "zion1oldissobella",
-        )
-        .unwrap();
+        let old_human =
+            Address::new(zion_l1_types::ChainId::ZionL1, vec![], "zion1oldhuman").unwrap();
+        let old_issobella =
+            Address::new(zion_l1_types::ChainId::ZionL1, vec![], "zion1oldissobella").unwrap();
         let cfg = NodeConfig {
             human_address: new_human.clone(),
             issobella_address: new_issobella.clone(),

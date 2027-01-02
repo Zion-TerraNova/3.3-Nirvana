@@ -23,6 +23,9 @@
 //! | POST   | /api/dao/treasury/:op_id/execute | Execute signed op (auth)    |
 //! | GET    | /metrics                     | Prometheus text metrics         |
 //!
+//! Citizens and petitions live in `api/community.rs`, elections in
+//! `api/election.rs`, decisions of the assembly in `api/assembly.rs`.
+//!
 //! ## Auth
 //!
 //! Governance writes accept a `zion_session` cookie (ZIS) or the operator
@@ -68,6 +71,13 @@ use crate::types::{
 };
 use crate::zis::{self, ZisClient, ZisUser};
 
+mod assembly;
+mod community;
+mod election;
+
+/// A household fits; a farm of made-up people does not.
+const SIGNUPS_PER_DAY: u32 = 5;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // App State
 // ─────────────────────────────────────────────────────────────────────────────
@@ -81,6 +91,8 @@ pub struct AppState {
     pub write_limiter: WriteLimiter,
     /// Dev/test only: with no API key, operator actions are allowed.
     pub allow_open_api: bool,
+    /// New citizens per network; signing up itself is free.
+    pub signup_limiter: WriteLimiter,
 }
 
 /// Per-client token bucket for mutating (POST) requests. The service binds
@@ -96,6 +108,15 @@ pub struct WriteLimiter {
 }
 
 impl WriteLimiter {
+    /// `count` at once, then the same number spread over a day.
+    fn daily(count: u32) -> Self {
+        Self {
+            refill: f64::from(count) / 86_400.0,
+            burst: f64::from(count),
+            ..Self::new(0)
+        }
+    }
+
     pub fn new(rpm: u32) -> Self {
         let burst = (rpm as f64 / 5.0).max(4.0);
         Self {
@@ -127,6 +148,18 @@ impl WriteLimiter {
     }
 }
 
+/// The visitor as reported by the web proxy; `None` for local callers.
+fn client_ip(headers: &HeaderMap) -> Option<String> {
+    let first = headers
+        .get("x-forwarded-for")?
+        .to_str()
+        .ok()?
+        .split(',')
+        .next()?
+        .trim();
+    (!first.is_empty()).then(|| first.to_string())
+}
+
 /// Rate-limit POST requests per client IP (X-Forwarded-For). GETs are not
 /// limited here — reads are cheap and already public.
 async fn write_rate_limit(
@@ -135,14 +168,7 @@ async fn write_rate_limit(
     next: Next,
 ) -> Result<Response, StatusCode> {
     if req.method() == Method::POST && state.write_limiter.refill > 0.0 {
-        let client = req
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "local".to_string());
+        let client = client_ip(req.headers()).unwrap_or_else(|| "local".to_string());
         if !state.write_limiter.check(&client).await {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
@@ -839,6 +865,8 @@ async fn stats(State(state): State<AppState>) -> Json<serde_json::Value> {
         "timelock_hours": cfg.timelock_hours,
         "min_vote_weight": cfg.min_vote_weight,
         "proposal_threshold": cfg.proposal_threshold,
+        // Protocol wallets that hold ZION but cannot vote (public addresses).
+        "excluded_voters": cfg.excluded_voters,
         "multisig": format!("{}-of-{}", cfg.multisig_threshold, cfg.multisig_total),
         // D5: parameter names a Parameter proposal may change at execution.
         "governable_parameters": crate::runtime::GovernanceRuntime::governable_parameters(),
@@ -871,13 +899,14 @@ async fn me(
         .zion_address()
         .ok_or_else(|| err("no active ZION L1 address linked to this ZIS account"))?
         .to_string();
-    let (rpc_url, proposal_threshold, min_vote_weight) = {
+    let (rpc_url, proposal_threshold, min_vote_weight, excluded) = {
         let rt = state.runtime.lock().await;
         let cfg = rt.config();
         (
             cfg.l1_rpc_url.clone(),
             cfg.proposal_threshold,
             cfg.min_vote_weight,
+            cfg.is_excluded_voter(&address),
         )
     };
     let chain_height = l1_chain_height(&rpc_url).await.map_err(db_err)?;
@@ -885,17 +914,30 @@ async fn me(
         .await
         .map_err(db_err)?;
 
-    Ok(ok(serde_json::json!({
+    let mut answer = community::profile(
+        &state,
+        &crate::community::Person {
+            user_id: user.id.clone(),
+            address: address.clone(),
+        },
+    )
+    .await;
+    let voting = serde_json::json!({
         "address": address,
         "chain_height": chain_height,
         "balance_atomic": balance.to_string(),
         "balance_zion": balance as f64 / FLOWERS_PER_ZION as f64,
-        "voting_power": balance.to_string(),
+        "voting_power": if excluded { 0 } else { balance }.to_string(),
+        "excluded_voter": excluded,
         "proposal_threshold": proposal_threshold,
         "min_vote_weight": min_vote_weight,
         "can_propose": balance >= proposal_threshold,
-        "can_vote": balance >= min_vote_weight,
-    })))
+        "can_vote": !excluded && balance >= min_vote_weight,
+    });
+    if let (Some(all), serde_json::Value::Object(voting)) = (answer.as_object_mut(), voting) {
+        all.extend(voting);
+    }
+    Ok(ok(answer))
 }
 
 async fn list_guardians(
@@ -1974,6 +2016,7 @@ pub async fn serve(
         zis,
         write_limiter: WriteLimiter::new(config.api_write_rpm),
         allow_open_api: config.allow_open_api,
+        signup_limiter: WriteLimiter::daily(SIGNUPS_PER_DAY),
     };
 
     let app = Router::new()
@@ -2006,6 +2049,9 @@ pub async fn serve(
             "/api/dao/treasury/:op_id/execute",
             post(execute_treasury_op),
         )
+        .merge(community::routes())
+        .merge(election::routes())
+        .merge(assembly::routes())
         .route("/metrics", get(prometheus))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2033,6 +2079,16 @@ mod tests {
         }
         assert!(!limiter.check("1.2.3.4").await);
         // A different client has its own bucket.
+        assert!(limiter.check("5.6.7.8").await);
+    }
+
+    #[tokio::test]
+    async fn one_network_signs_up_five_people_a_day() {
+        let limiter = WriteLimiter::daily(SIGNUPS_PER_DAY);
+        for _ in 0..5 {
+            assert!(limiter.check("1.2.3.4").await);
+        }
+        assert!(!limiter.check("1.2.3.4").await);
         assert!(limiter.check("5.6.7.8").await);
     }
 
@@ -2247,6 +2303,7 @@ mod tests {
             zis: ZisClient::new(false, "http://127.0.0.1:1"),
             write_limiter: WriteLimiter::new(0),
             allow_open_api,
+            signup_limiter: WriteLimiter::daily(SIGNUPS_PER_DAY),
         }
     }
 

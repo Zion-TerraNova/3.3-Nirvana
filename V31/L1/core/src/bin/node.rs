@@ -9,6 +9,7 @@ use std::sync::Arc;
 use clap::Parser;
 use tokio::sync::watch;
 use tracing::info;
+use zion_core::mainnet_defaults;
 use zion_core::node::{Node, NodeConfig};
 use zion_core::v3_compat::{
     MAINNET_CANONICAL_HUMANITARIAN_SUBSIDY_WALLET, MAINNET_CANONICAL_ISSOBELLA_SUBSIDY_WALLET,
@@ -36,13 +37,15 @@ struct Args {
     #[arg(long, default_value = "0.0.0.0:0", env = "ZION_V3_P2P_BIND")]
     v3_p2p: SocketAddr,
 
-    /// Humanitarian coinbase recipient.
-    #[arg(long, default_value = MAINNET_CANONICAL_HUMANITARIAN_SUBSIDY_WALLET)]
-    human: String,
+    /// Humanitarian coinbase recipient. When none of the `--human`,
+    /// `--issobella`, `--previous-*` and `--role-activation-height` settings is
+    /// given, the node uses the mainnet recipients.
+    #[arg(long)]
+    human: Option<String>,
 
-    /// Issobella coinbase recipient.
-    #[arg(long, default_value = MAINNET_CANONICAL_ISSOBELLA_SUBSIDY_WALLET)]
-    issobella: String,
+    /// Issobella coinbase recipient (see `--human`).
+    #[arg(long)]
+    issobella: Option<String>,
 
     /// Legacy humanitarian coinbase recipient used below `--role-activation-height`.
     #[arg(long, env = "ZION_PREVIOUS_HUMAN_ADDRESS")]
@@ -53,15 +56,16 @@ struct Args {
     previous_issobella: Option<String>,
 
     /// Block height at which `--human`/`--issobella` replace the legacy
-    /// recipients. Defaults to disabled (`u64::MAX`).
-    #[arg(long, env = "ZION_ROLE_ACTIVATION_HEIGHT", default_value_t = u64::MAX)]
-    role_activation_height: u64,
+    /// recipients. Mainnet: 167185 (see `--human`); otherwise disabled.
+    #[arg(long, env = "ZION_ROLE_ACTIVATION_HEIGHT")]
+    role_activation_height: Option<u64>,
 
     /// Skip seeding the genesis block (used when importing a migration snapshot).
     #[arg(long, default_value_t = false)]
     no_genesis: bool,
 
-    /// Seed peer(s) for P2P block sync. Repeat for multiple peers.
+    /// Seed peer(s) for P2P block sync. Repeat for multiple peers. Without any,
+    /// a mainnet node uses the built-in seed; `ZION_SEED_PEERS=none` turns it off.
     #[arg(long, short = 'P')]
     peer: Vec<SocketAddr>,
 
@@ -94,22 +98,19 @@ struct Args {
     block_retention: usize,
 
     /// Block height at which V31 premine locks and coinbase maturity rules
-    /// activate. Defaults to disabled (`u64::MAX`) so the binary does not
-    /// hard-fork an existing chain until the operator explicitly enables it.
-    #[arg(long, env = "ZION_SOFT_FORK_ACTIVATION", default_value_t = u64::MAX)]
-    soft_fork_activation_height: u64,
+    /// activate. Defaults to 13100 on mainnet, disabled under `--testnet`.
+    #[arg(long, env = "ZION_SOFT_FORK_ACTIVATION")]
+    soft_fork_activation_height: Option<u64>,
 
     /// Node reward pool address. The 1% block subsidy slot is minted here once
-    /// `--node-reward-activation-height` is reached. Defaults to the canonical
-    /// node reward wallet (the same as the legacy pool-fee wallet).
-    #[arg(long, env = "ZION_NODE_REWARD_ADDRESS", default_value = MAINNET_CANONICAL_NODE_REWARD_WALLET)]
-    node_reward_address: String,
+    /// `--node-reward-activation-height` is reached.
+    #[arg(long, env = "ZION_NODE_REWARD_ADDRESS")]
+    node_reward_address: Option<String>,
 
     /// Block height at which the 1% node reward pool is minted instead of burned.
-    /// Defaults to `u64::MAX` (disabled) so the binary does not hard-fork until
-    /// the operator explicitly enables the soft fork.
-    #[arg(long, env = "ZION_NODE_REWARD_ACTIVATION", default_value_t = u64::MAX)]
-    node_reward_activation_height: u64,
+    /// Defaults to 182000 on mainnet (D-101), disabled under `--testnet`.
+    #[arg(long, env = "ZION_NODE_REWARD_ACTIVATION")]
+    node_reward_activation_height: Option<u64>,
 
     /// Block height at which hybrid zpq1 outputs/witness activate.
     /// Defaults to 167_000 on mainnet (D-096) and 10 under `--testnet`;
@@ -145,39 +146,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let human = Address::new(ChainId::ZionL1, vec![], &args.human)
+    let role_args = mainnet_defaults::RoleArgs {
+        human: args.human.clone(),
+        issobella: args.issobella.clone(),
+        previous_human: args.previous_human.clone(),
+        previous_issobella: args.previous_issobella.clone(),
+        activation_height: args.role_activation_height,
+    };
+    // Own coinbase recipients mean a private chain: never dial mainnet from it.
+    let follow_mainnet = !args.testnet && role_args.is_unset();
+    let roles = mainnet_defaults::roles(role_args, args.testnet);
+    let soft_fork_activation_height = mainnet_defaults::height(
+        args.soft_fork_activation_height,
+        mainnet_defaults::SOFT_FORK_HEIGHT,
+        args.testnet,
+    );
+    let node_reward_activation_height = mainnet_defaults::height(
+        args.node_reward_activation_height,
+        mainnet_defaults::NODE_REWARD_HEIGHT,
+        args.testnet,
+    );
+
+    let node_reward_address = args.node_reward_address.unwrap_or_else(|| {
+        if args.testnet {
+            MAINNET_CANONICAL_NODE_REWARD_WALLET.to_string()
+        } else {
+            mainnet_defaults::NODE_REWARD_ADDRESS.to_string()
+        }
+    });
+
+    let human = Address::new(ChainId::ZionL1, vec![], &roles.human)
         .map_err(|e| format!("invalid human address: {e}"))?;
-    let issobella = Address::new(ChainId::ZionL1, vec![], &args.issobella)
+    let issobella = Address::new(ChainId::ZionL1, vec![], &roles.issobella)
         .map_err(|e| format!("invalid issobella address: {e}"))?;
-    let previous_human = args
+    let previous_human = roles
         .previous_human
         .as_deref()
         .map(|a| Address::new(ChainId::ZionL1, vec![], a))
         .transpose()
         .map_err(|e| format!("invalid previous human address: {e}"))?;
-    let previous_issobella = args
+    let previous_issobella = roles
         .previous_issobella
         .as_deref()
         .map(|a| Address::new(ChainId::ZionL1, vec![], a))
         .transpose()
         .map_err(|e| format!("invalid previous issobella address: {e}"))?;
-    let node_reward = Address::new(ChainId::ZionL1, vec![], &args.node_reward_address)
+    let node_reward = Address::new(ChainId::ZionL1, vec![], &node_reward_address)
         .map_err(|e| format!("invalid node reward address: {e}"))?;
 
-    // Build seed peers: CLI --peer args + ZION_SEED_PEERS env.
-    let mut seed_peers = args.peer.clone();
-    if let Ok(env_peers) = std::env::var("ZION_SEED_PEERS") {
-        for entry in env_peers.split(',') {
-            let entry = entry.trim();
-            if !entry.is_empty() && entry != "none" && entry != "empty" {
-                if let Ok(addr) = entry.parse::<SocketAddr>() {
-                    if !seed_peers.contains(&addr) {
-                        seed_peers.push(addr);
-                    }
-                }
-            }
-        }
-    }
+    // Seed peers: --peer, then ZION_SEED_PEERS, else the built-in mainnet seed.
+    let seed_peers = mainnet_defaults::seed_peers(
+        &args.peer,
+        std::env::var("ZION_SEED_PEERS").ok().as_deref(),
+        follow_mainnet,
+    );
 
     let v3_human = args
         .v3_human
@@ -193,7 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         v3_p2p_addr: args.v3_p2p,
         human_address: human,
         issobella_address: issobella,
-        role_activation_height: args.role_activation_height,
+        role_activation_height: roles.activation_height,
         previous_human_address: previous_human,
         previous_issobella_address: previous_issobella,
         no_genesis: args.no_genesis,
@@ -203,12 +225,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         v3_issobella_address: v3_issobella.clone(),
         v3_no_genesis: args.v3_no_genesis || args.testnet,
         v3_checkpoint_path: args.v3_checkpoint,
-        soft_fork_activation_height: args.soft_fork_activation_height,
+        soft_fork_activation_height,
         node_reward_address: node_reward,
-        node_reward_activation_height: args.node_reward_activation_height,
-        pqc_activation_height: args
-            .pqc_activation_height
-            .unwrap_or(if args.testnet { 10 } else { 167_000 }),
+        node_reward_activation_height,
+        pqc_activation_height: args.pqc_activation_height.unwrap_or(if args.testnet {
+            10
+        } else {
+            167_000
+        }),
         pqc_network: if args.testnet && args.pqc_network == "mainnet" {
             zion_core::pqc::Network::Testnet
         } else {
@@ -245,19 +269,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.block_retention.to_string()
         }
     );
-    if args.soft_fork_activation_height != u64::MAX {
+    if soft_fork_activation_height != u64::MAX {
         info!(
             "soft_fork_activation_height={}",
-            args.soft_fork_activation_height
+            soft_fork_activation_height
         );
     } else {
         info!("soft_fork_activation=disabled");
     }
-    if args.node_reward_activation_height != u64::MAX {
-        info!("node_reward_address={}", args.node_reward_address);
+    if node_reward_activation_height != u64::MAX {
+        info!("node_reward_address={}", node_reward_address);
         info!(
             "node_reward_activation_height={}",
-            args.node_reward_activation_height
+            node_reward_activation_height
         );
     } else {
         info!("node_reward=disabled");

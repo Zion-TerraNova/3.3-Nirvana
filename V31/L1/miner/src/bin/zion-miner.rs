@@ -1382,7 +1382,7 @@ async fn srbminer_json(
                 "total": accepted + rejected,
                 "accepted": accepted,
                 "rejected": rejected,
-                "avg_find_time": if accepted > 0 { uptime / accepted } else { 0 },
+                "avg_find_time": uptime.checked_div(accepted).unwrap_or(0),
             },
             "hashrate": {
                 "1min": hashrate,

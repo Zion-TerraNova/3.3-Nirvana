@@ -41,7 +41,7 @@ pub const DNS_SEEDS: &[&str] = &[];
 
 /// Well-known bootstrap nodes for UDP announcements.
 pub const BOOTSTRAP_NODES: &[(&str, u16)] = &[
-    // 3.0.4 canonical mainnet server (old Edge 127.0.0.2 decommissioned 2026-07-07).
+    // EDGE2, the only production host (EDGE1 retired 2026-12-17).
     ("207.180.217.100", 8335),
 ];
 

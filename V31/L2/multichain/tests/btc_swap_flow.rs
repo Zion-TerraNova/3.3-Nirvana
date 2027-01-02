@@ -14,7 +14,7 @@
 //! WARP_BTC_OPERATOR_WIF=<operator WIF, funded> \
 //! WARP_BTC_USER_WIF=<user WIF, funded> \
 //! # optional but recommended on regtest — command run by the test to mine:
-//! WARP_BTC_MINE_CMD='ssh zion-new docker exec esplora-regtest bitcoin-cli -regtest generatetoaddress {n} <miner addr>' \
+//! WARP_BTC_MINE_CMD='docker exec esplora-regtest bitcoin-cli -regtest generatetoaddress {n} <miner addr>' \
 //! cargo test -p zion-multichain --test btc_swap_flow -- --ignored --nocapture
 //! ```
 //!

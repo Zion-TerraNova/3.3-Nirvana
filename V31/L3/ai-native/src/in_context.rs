@@ -325,7 +325,7 @@ mod tests {
             0.90,
             0.80,
             vec![("klid".to_string(), 0.6), ("soucit".to_string(), 0.8)],
-            vec![("Yeshuae".to_string(), 1.0), ("Ericka".to_string(), 0.9)],
+            vec![("Rama".to_string(), 1.0), ("Sita".to_string(), 0.9)],
             vec![
                 "Meditoval 30 minut.".to_string(),
                 "Odpověděl na dotaz o karmě.".to_string(),
@@ -358,7 +358,7 @@ mod tests {
     fn test_context_snapshot_closest_bond() {
         let snap = sample_snapshot();
         let (name, trust) = snap.closest_bond().expect("No bond");
-        assert_eq!(name, "Yeshuae");
+        assert_eq!(name, "Rama");
         assert!((trust - 1.0).abs() < 1e-9);
     }
 

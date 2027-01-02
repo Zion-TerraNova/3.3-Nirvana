@@ -42,6 +42,11 @@ const OUT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OUT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const OUT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Blocks requested from a peer at once. Asking for the whole missing range in
+/// one message made a fresh node time out forever on a long chain, and made the
+/// serving peer load its entire chain into memory for every attempt.
+const SYNC_BATCH_BLOCKS: u64 = 500;
+
 /// P2P listener.
 pub struct P2P {
     node: Arc<Node>,
@@ -459,13 +464,42 @@ async fn sync_peer(
             peer_height,
             peer
         );
-        let blocks = get_blocks(peer, our_height + 1, peer_height).await?;
+        download_blocks(node, peer, our_height + 1, peer_height, SYNC_BATCH_BLOCKS).await?;
+    }
+    Ok(())
+}
+
+/// Fetch and submit blocks `start..=end` in batches of at most `batch` blocks.
+/// Stops at the first rejected block or when the peer has nothing more to give;
+/// the next sync round continues from wherever our chain ended up.
+async fn download_blocks(
+    node: &Node,
+    peer: SocketAddr,
+    start: u64,
+    end: u64,
+    batch: u64,
+) -> Result<(), crate::node::NodeError> {
+    let mut next = start;
+    while next <= end {
+        let last = end.min(next + batch - 1);
+        let blocks = get_blocks(peer, next, last).await?;
+        // A peer may send fewer blocks than asked for; go on from the last one.
+        let Some(received) = blocks.last().map(|b| b.header.height) else {
+            break;
+        };
+        if received < next {
+            break;
+        }
         for block in blocks {
             if let Err(e) = node.submit_block(block).await {
                 warn!("sync rejected block: {}", e);
-                break;
+                return Ok(());
             }
         }
+        if end - start >= batch {
+            info!("synced up to block {received} of {end} from {peer}");
+        }
+        next = received + 1;
     }
     Ok(())
 }
@@ -631,6 +665,69 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// A peer that returns at most `cap` blocks per reply and records the
+    /// ranges it was asked for.
+    async fn spawn_recording_peer(
+        blocks: Vec<Block>,
+        cap: usize,
+    ) -> (SocketAddr, Arc<std::sync::Mutex<Vec<(u64, u64)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (reader, mut writer) = stream.split();
+                let line = BufReader::new(reader).lines().next_line().await;
+                let Ok(Some(line)) = line else { continue };
+                let Ok(Message::GetBlocks {
+                    start_height,
+                    end_height,
+                }) = serde_json::from_str(&line)
+                else {
+                    continue;
+                };
+                log.lock().unwrap().push((start_height, end_height));
+                let blocks = blocks
+                    .iter()
+                    .filter(|b| (start_height..=end_height).contains(&b.header.height))
+                    .take(cap)
+                    .cloned()
+                    .collect();
+                let _ = write_message(&mut writer, &Message::Blocks { blocks }).await;
+            }
+        });
+        (addr, asked)
+    }
+
+    #[tokio::test]
+    async fn long_range_is_downloaded_in_batches() {
+        let source = new_node().await;
+        let m = miner("zion1batchminer");
+        let mut blocks = Vec::new();
+        for _ in 0..5 {
+            blocks.push(mine_next(&source, &m).await);
+        }
+
+        let (peer, asked) = spawn_recording_peer(blocks.clone(), 100).await;
+        let node = new_node().await;
+        download_blocks(&node, peer, 1, 5, 2).await.unwrap();
+        assert_eq!(node.storage.height().await.unwrap(), 5);
+        assert_eq!(*asked.lock().unwrap(), [(1, 2), (3, 4), (5, 5)]);
+
+        // A peer that sends less than it was asked for must not leave a gap.
+        let (peer, asked) = spawn_recording_peer(blocks, 1).await;
+        let node = new_node().await;
+        download_blocks(&node, peer, 1, 5, 3).await.unwrap();
+        assert_eq!(node.storage.height().await.unwrap(), 5);
+        assert_eq!(asked.lock().unwrap().len(), 5);
+
+        // A peer that claims more than it has ends the round instead of looping.
+        let (peer, asked) = spawn_recording_peer(Vec::new(), 1).await;
+        download_blocks(&node, peer, 6, 9, 3).await.unwrap();
+        assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
     fn test_manager() -> PeerManager {

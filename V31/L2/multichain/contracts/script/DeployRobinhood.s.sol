@@ -13,7 +13,7 @@ import {ZIONBridge} from "../src/evm/ZIONBridge.sol";
 ///           ZIONBridge = CREATE nonce1 = 0xa5a09b2C09A7182BBA9623A2D2cd46cD7D041721
 ///
 ///         REQUIRED before running:
-///           - PRIVATE_KEY = deployer key (validator-1 /etc/zion/keys/validator.key)
+///           - PRIVATE_KEY = deployer key
 ///           - deployer 0xdde17506…D186 funded with ETH on chain 4663
 ///           - deployer nonce on 4663 MUST be 0 (verified 2026-09-20)
 ///

@@ -448,18 +448,12 @@ impl L1Endpoints {
                 )
             });
         }
-        let mut out: Vec<Option<std::collections::HashSet<String>>> =
-            vec![None; n];
+        let mut out: Vec<Option<std::collections::HashSet<String>>> = vec![None; n];
         while let Some(joined) = set.join_next().await {
             if let Ok((idx, Ok(resp))) = joined {
                 if resp.error.is_none() || resp.error.as_ref().is_some_and(|e| e.is_null()) {
                     if let Some(entries) = resp.result {
-                        out[idx] = Some(
-                            entries
-                                .into_iter()
-                                .filter_map(|e| e.id_hash)
-                                .collect(),
-                        );
+                        out[idx] = Some(entries.into_iter().filter_map(|e| e.id_hash).collect());
                     } else {
                         out[idx] = Some(std::collections::HashSet::new());
                     }

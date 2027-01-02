@@ -4499,8 +4499,10 @@ mod tests {
         let pre_pow_hash = [0u8; 32];
         let timestamp: u64 = 1_234_567_890;
         let u64s: Vec<u64> = pre_pow_hash
-            .chunks_exact(8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b))
             .collect();
         let en1 = "03da";
         let en2_size = 6;

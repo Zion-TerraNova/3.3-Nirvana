@@ -19,6 +19,16 @@ use zion_dao::types::FLOWERS_PER_ZION;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The daemon is configured by env and file only. Without this, asking an
+    // installed binary for `--version` started a second instance of it.
+    if let Some(arg) = env::args().nth(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("zion-dao {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        anyhow::bail!("unknown argument {arg}; configure with DAO_CONFIG and DAO_* variables");
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -115,7 +125,16 @@ async fn main() -> anyhow::Result<()> {
             let mut tick = tokio::time::interval(interval);
             loop {
                 tick.tick().await;
-                let tallied = rt.lock().await.process_expired();
+                let (tallied, db, rules) = {
+                    let mut rt = rt.lock().await;
+                    (rt.process_expired(), rt.db(), rt.config().elections.clone())
+                };
+                if let Some(Ok(Err(error))) = db.as_ref().map(|db| {
+                    db.lock()
+                        .map(|db| db.advance_assembly(&rules, chrono::Utc::now()))
+                }) {
+                    tracing::warn!("elections: {error}");
+                }
                 if tallied > 0 {
                     tracing::info!("[DAO] Tallied {} expired proposal(s)", tallied);
                 }

@@ -560,16 +560,12 @@ pub fn webhook_url_allowed(url: &str) -> bool {
         .unwrap_or("")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if host.is_empty()
+    !(host.is_empty()
         || host == "localhost"
         || host.ends_with(".local")
         || host.ends_with(".internal")
         || host.ends_with(".localhost")
-        || host.parse::<std::net::IpAddr>().is_ok()
-    {
-        return false;
-    }
-    true
+        || host.parse::<std::net::IpAddr>().is_ok())
 }
 
 // ---------------------------------------------------------------------------

@@ -59,7 +59,7 @@ test('engine-window-policy: oasis. in-place, apex onboard + subdomény in-app, e
   assert.equal(classifyNavigation('https://zionterranova.com/intro', origin).kind, 'app-window');
   assert.equal(classifyNavigation('https://app.zionterranova.com/download', origin).kind, 'app-window');
   assert.equal(classifyNavigation('https://pool.zionterranova.com/', origin).kind, 'app-window');
-  assert.equal(classifyNavigation('https://github.com/Zion-TerraNova/v3-Mainnet/releases/download/v3.3.8-desktop/a.exe', origin).kind, 'external');
+  assert.equal(classifyNavigation('https://github.com/Zion-TerraNova/3.3-Nirvana/releases/download/v3.3.11-desktop/a.exe', origin).kind, 'external');
   assert.equal(classifyNavigation('https://evil.example.com/', origin).kind, 'external');
   assert.equal(classifyNavigation('file:///etc/passwd', origin).kind, 'block');
   assert.equal(classifyNavigation('javascript:alert(1)', origin).kind, 'block');

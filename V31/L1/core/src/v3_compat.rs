@@ -739,7 +739,7 @@ fn merkle_root(hashes: &[[u8; 32]]) -> [u8; 32] {
             level.push(last);
         }
         let mut next = Vec::with_capacity(level.len() / 2);
-        for pair in level.chunks_exact(2) {
+        for pair in level.as_chunks::<2>().0 {
             let mut combined = [0u8; 64];
             combined[..32].copy_from_slice(&pair[0]);
             combined[32..].copy_from_slice(&pair[1]);

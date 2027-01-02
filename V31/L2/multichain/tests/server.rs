@@ -1,5 +1,8 @@
 //! HTTP-level integration tests for the `zion-multichain` API gateway.
 
+// Testy drží zámek přes `await` záměrně: sdílejí proměnné prostředí.
+#![allow(clippy::await_holding_lock)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 

@@ -685,7 +685,13 @@ impl Pool {
         let is_native = pl.is_native_payout_coin(coin);
         if external_share_accrues_pplns(is_native, &chain, coin, worker_name) {
             register_resolved_target(&mut pl, worker_name, &chain, &address);
-            pl.record_share_with_diff_for_coin(worker_name, worker_name, height, weight.max(1), coin);
+            pl.record_share_with_diff_for_coin(
+                worker_name,
+                worker_name,
+                height,
+                weight.max(1),
+                coin,
+            );
         } else {
             pl.record_revenue_boost_share(coin, weight);
         }
@@ -752,7 +758,13 @@ impl Pool {
         let is_native = pl.is_native_payout_coin(coin);
         if external_share_accrues_pplns(is_native, &chain, coin, worker_name) {
             register_resolved_target(&mut pl, worker_name, &chain, &address);
-            pl.record_share_with_diff_for_coin(worker_name, worker_name, height, weight.max(1), coin);
+            pl.record_share_with_diff_for_coin(
+                worker_name,
+                worker_name,
+                height,
+                weight.max(1),
+                coin,
+            );
         } else {
             pl.record_revenue_boost_share(coin, weight);
         }
@@ -1047,7 +1059,9 @@ impl Pool {
         self.pplns
             .lock()
             .expect("pplns lock poisoned")
-            .with_pool_fee_recorded(operator_fee, |pl| pl.try_compute_miner_payouts(miner_reward))
+            .with_pool_fee_recorded(operator_fee, |pl| {
+                pl.try_compute_miner_payouts(miner_reward)
+            })
     }
 
     /// Winner-take-all payout for a SOLO-port block: the entire protocol
@@ -1573,6 +1587,7 @@ impl Pool {
     }
 
     /// `true` when this block's reward has already been distributed.
+    #[cfg(test)]
     pub(crate) fn is_paid_block(&self, height: u64) -> bool {
         self.paid_block_heights.contains(&height)
     }
@@ -2135,10 +2150,11 @@ mod tests {
         // Two equal workers
         for w in ["w1", "w2"] {
             pool.register_worker(w);
-            pool.pplns
-                .lock()
-                .unwrap()
-                .register_address_with_chain(w, "zion1s0t7f8q680t4h6v7g240p4k7g2s0a4z8g3cc5h5", "zion");
+            pool.pplns.lock().unwrap().register_address_with_chain(
+                w,
+                "zion1s0t7f8q680t4h6v7g240p4k7g2s0a4z8g3cc5h5",
+                "zion",
+            );
             pool.pplns
                 .lock()
                 .unwrap()
@@ -2163,8 +2179,12 @@ mod tests {
         let zion_addr = "zion1s0t7f8q680t4h6v7g240p4k7g2s0a4z8g3cc5h5";
         let qtu_addr = "qzjoHwaJ2GfiRSHyYkYcpoJFbHct9pb9EAbs7sE51Uhj8r2zb";
         // Pure helper rules:
-        assert!(!external_share_accrues_pplns(true, "zion", "qtu", zion_addr));
-        assert!(external_share_accrues_pplns(true, "quantus", "qtu", qtu_addr));
+        assert!(!external_share_accrues_pplns(
+            true, "zion", "qtu", zion_addr
+        ));
+        assert!(external_share_accrues_pplns(
+            true, "quantus", "qtu", qtu_addr
+        ));
         // SRB sidecar revenue tag (dot-free suffix → QTU login rfind('.') safe):
         let srb_worker = format!("{qtu_addr}.desktop-{REVENUE_BOOST_WORKER_TAG}");
         assert!(external_share_accrues_pplns(false, "zion", "vrsc", "alice"));
@@ -2212,10 +2232,7 @@ mod tests {
         let snap = pool.pplns.lock().unwrap().snapshot();
         let mut restored = PplnsEngine::new(PplnsConfig::default());
         restored.restore(snap);
-        assert_eq!(
-            restored.revenue_boost_maps().0.get("qtu").copied(),
-            Some(2)
-        );
+        assert_eq!(restored.revenue_boost_maps().0.get("qtu").copied(), Some(2));
         let snap_json = serde_json::to_string(&pool.pplns.lock().unwrap().snapshot()).unwrap();
         assert!(!snap_json.is_empty());
         let mut value: serde_json::Value = serde_json::from_str(&snap_json).unwrap();

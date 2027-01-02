@@ -310,6 +310,7 @@ fn base32_decode_32(body: &str) -> Option<[u8; 32]> {
 /// Deterministic hybrid keypair derived from one 32-byte master seed.
 /// Matches `QZION/testnet`, SDK and PoC (same domains/labels), so the
 /// testnet vectors are reproducible in L1.
+#[allow(clippy::large_enum_variant)] // Box by změnil tvar typu pro volající bez přínosu
 pub enum HybridKeypair {
     MlDsa65 {
         ed: SigningKey,
@@ -553,7 +554,7 @@ fn read_u16(bytes: &[u8], pos: &mut usize) -> Result<u16, PqcError> {
 }
 
 fn base32_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() * 8 + 4) / 5);
+    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
     let mut buffer: u32 = 0;
     let mut bits: u32 = 0;
     for byte in data {
@@ -575,7 +576,7 @@ fn base32_encode(data: &[u8]) -> String {
 fn address_checksum(network: Network, scheme_code: &str, body: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(ADDRESS_PREFIX.as_bytes());
-    hasher.update(&[network.code() as u8]);
+    hasher.update([network.code() as u8]);
     hasher.update(scheme_code.as_bytes());
     hasher.update(body.as_bytes());
     let digest = hasher.finalize();

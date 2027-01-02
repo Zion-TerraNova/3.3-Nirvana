@@ -2,7 +2,7 @@ name: ZION Public Desktop Miner — Multi-OS Release
 
 # Builds the public desktop miner for Linux, Windows and macOS, then uploads
 # the artifacts to the public repository:
-#   https://github.com/Zion-TerraNova/v3-Mainnet
+#   https://github.com/Zion-TerraNova/3.3-Nirvana
 #
 # Required repository secret:
 #   PUBLIC_RELEASE_TOKEN  -- GitHub PAT with 'repo' or 'public_repo' scope,
@@ -74,7 +74,7 @@ env:
   # The tracked release/ symlink targets an operator disk and is unavailable in
   # CI. Use a separate local directory; dist/ must remain the bundled app output.
   ZION_RELEASE_DIR: 'release-local'
-  PUBLIC_REPO: ${{ github.event_name == 'workflow_dispatch' && inputs.public_repo || 'Zion-TerraNova/v3-Mainnet' }}
+  PUBLIC_REPO: ${{ github.event_name == 'workflow_dispatch' && inputs.public_repo || 'Zion-TerraNova/3.3-Nirvana' }}
 
 defaults:
   run:

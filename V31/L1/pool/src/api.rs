@@ -5595,9 +5595,8 @@ mod tests {
         // ZION bech32.
         assert!(pool.wallet_is_valid("zion1074344t7k686j6n8a0l6t0f4c8d828y083xh4m2"));
         // QZION mainnet ML-DSA-65 hybrid payout wallet (D-089/D-090).
-        assert!(pool.wallet_is_valid(
-            "zpq1m65l3ap20xn2kdj4he4ud9xfgen5gyjqsw4u9w0jfrssk2cdw7rzgp026njth0"
-        ));
+        assert!(pool
+            .wallet_is_valid("zpq1m65l3ap20xn2kdj4he4ud9xfgen5gyjqsw4u9w0jfrssk2cdw7rzgp026njth0"));
         // QTU bare qz-SS58 + chain-tagged.
         assert!(pool.wallet_is_valid("qzABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234567890ab"));
         assert!(pool.wallet_is_valid("qtu:qzABCDEFGHIJKLMNOPQRSTUVWXYZabcdef1234567890ab"));

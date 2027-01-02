@@ -4,12 +4,15 @@
 //! governance runtime, and HTTP API.
 
 pub mod api;
+pub mod assembly;
 pub mod budget;
 pub mod co_admin;
+pub mod community;
 pub mod config;
 pub mod consent;
 pub mod cross_layer;
 pub mod db;
+pub mod election;
 pub mod error;
 pub mod executor;
 pub mod humanitarian;

@@ -4,6 +4,9 @@
 //! and exercises `HttpSolverClient` through the `/v1/swap/intent/:id/broadcast`
 //! route. The winning bid is auto-submitted and then executed on the buyer.
 
+// Testy drží zámek přes `await` záměrně: sdílejí proměnné prostředí.
+#![allow(clippy::await_holding_lock)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 

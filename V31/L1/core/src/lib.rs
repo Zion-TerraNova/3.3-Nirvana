@@ -14,6 +14,7 @@ pub mod emission;
 pub mod fee;
 pub mod genesis;
 pub mod ibd;
+pub mod mainnet_defaults;
 pub mod mempool;
 pub mod metrics;
 pub mod migration;

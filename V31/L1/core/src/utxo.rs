@@ -624,6 +624,7 @@ fn validate_hybrid_output(
 ///   <32B preimage> <64B signature> <32B pubkey>
 /// HTLC refund input:
 ///   <64B signature> <32B pubkey>
+#[allow(clippy::too_many_arguments)]
 fn verify_input(
     index: usize,
     input: &TransactionInput,

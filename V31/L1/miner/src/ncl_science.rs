@@ -38,8 +38,7 @@ struct ScienceSpec {
     bytes: &'static str,
 }
 
-const SPEC_ALCUBIERRE_EKAM_V1: &str =
-    include_str!("../../../../docs/desci/ncl-pilot-spec-v1.txt");
+const SPEC_ALCUBIERRE_EKAM_V1: &str = include_str!("../../../../docs/desci/ncl-pilot-spec-v1.txt");
 
 const SPECS: &[ScienceSpec] = &[ScienceSpec {
     name: "alcubierre-ekam-scan",
@@ -47,6 +46,8 @@ const SPECS: &[ScienceSpec] = &[ScienceSpec {
 }];
 
 /// Zlatý řez — ladder i šířky cascade stěny.
+// `consts::GOLDEN_RATIO` je novější než toolchain release buildů (1.97).
+#[allow(clippy::approx_constant)]
 const PHI: f64 = 1.618033988749895;
 
 /// Grid funkcionálu: `r ∈ [0, 4]`, `n = 200_001` (spec §GRID).
@@ -89,7 +90,8 @@ fn phi_functional(r: &[f64], f: &[f64]) -> f64 {
     let n = r.len();
     let h = r[1] - r[0];
     let df = gradient(f, h);
-    let mut acc = 0.5 * df[0] * df[0] * r[0] * r[0] + 0.5 * df[n - 1] * df[n - 1] * r[n - 1] * r[n - 1];
+    let mut acc =
+        0.5 * df[0] * df[0] * r[0] * r[0] + 0.5 * df[n - 1] * df[n - 1] * r[n - 1] * r[n - 1];
     for i in 1..n - 1 {
         acc += df[i] * df[i] * r[i] * r[i];
     }
@@ -112,7 +114,12 @@ fn wall_band(r: &[f64], f: &[f64], sigma: f64) -> Vec<bool> {
 /// Phi-násobcích frekvencí, okenní na pásmu stěny. `out[i] = 0` mimo band.
 fn ekam_shape(r: &[f64], f0: &[f64], sigma: f64, k_lines: usize) -> Vec<f64> {
     let band = wall_band(r, f0, sigma);
-    let rb: Vec<f64> = r.iter().zip(band.iter()).filter(|(_, &b)| b).map(|(&v, _)| v).collect();
+    let rb: Vec<f64> = r
+        .iter()
+        .zip(band.iter())
+        .filter(|(_, &b)| b)
+        .map(|(&v, _)| v)
+        .collect();
     if rb.is_empty() {
         return vec![0.0; r.len()];
     }
@@ -209,7 +216,9 @@ pub fn is_science_job(input_hash: &str) -> bool {
 }
 
 fn compute_spec_match(input_hash: &str) -> Option<&'static ScienceSpec> {
-    SPECS.iter().find(|s| spec_input_hash(s.name).as_deref() == Some(input_hash))
+    SPECS
+        .iter()
+        .find(|s| spec_input_hash(s.name).as_deref() == Some(input_hash))
 }
 
 /// Kanonický JSON výsledků — klíče seřazené (BTreeMap), floaty `%.10e`
@@ -235,21 +244,25 @@ fn alcubierre_ekam_scan() -> String {
 
     for &sigma in &SIGMAS {
         let f0: Vec<f64> = r.iter().map(|&ri| f_std_at(ri, sigma)).collect();
-        results.insert(format!("sigma={sigma};profile=std"), phi_functional(&r, &f0));
+        results.insert(
+            format!("sigma={sigma};profile=std"),
+            phi_functional(&r, &f0),
+        );
 
         for &s in &THICK_LEVERS {
             let se = sigma / s;
             let ft: Vec<f64> = r.iter().map(|&ri| f_std_at(ri, se)).collect();
-            results.insert(format!("sigma={sigma};profile=thick{s}"), phi_functional(&r, &ft));
+            results.insert(
+                format!("sigma={sigma};profile=thick{s}"),
+                phi_functional(&r, &ft),
+            );
         }
 
         // tvar ekam se počítá jednou na (sigma, K), eps se aplikuje levně
         for &k in &K_GRID {
             let shape = ekam_shape(&r, &f0, sigma, k);
             for &eps in &EKAM_EPS {
-                let fe: Vec<f64> = (0..n)
-                    .map(|i| f_ekam_at(f0[i], shape[i], eps))
-                    .collect();
+                let fe: Vec<f64> = (0..n).map(|i| f_ekam_at(f0[i], shape[i], eps)).collect();
                 results.insert(
                     format!("sigma={sigma};profile=ekam;eps={eps};K={k}"),
                     phi_functional(&r, &fe),
@@ -306,7 +319,7 @@ mod tests {
         // modifikace spec souboru změní tento test — záměr (spec = contract)
         assert_eq!(hex.len(), 64);
         assert!(is_science_job(&hex));
-        assert!(!is_science_job(&blake3::hash(b"unknown").to_hex().to_string()));
+        assert!(!is_science_job(blake3::hash(b"unknown").to_hex().as_ref()));
     }
 
     #[test]

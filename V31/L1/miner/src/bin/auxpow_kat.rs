@@ -12,7 +12,7 @@
 /// solution; returning false stops enumeration early.
 #[allow(dead_code)]
 fn dynex_enum_solutions(lits: &[i32], nv: usize, cb: &mut dyn FnMut(u64) -> bool) {
-    let clauses: Vec<[i32; 3]> = lits.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let clauses: Vec<[i32; 3]> = lits.as_chunks::<3>().0.to_vec();
 
     fn rec(
         clauses: &[[i32; 3]],

@@ -23,9 +23,16 @@ pub enum UpdateCmd {
 }
 
 const GITHUB_RELEASES_URL: &str =
-    "https://api.github.com/repos/Zion-TerraNova/v3-Mainnet/releases/latest";
+    "https://api.github.com/repos/Zion-TerraNova/3.3-Nirvana/releases/latest";
 const GITHUB_TAGGED_URL: &str =
-    "https://api.github.com/repos/Zion-TerraNova/v3-Mainnet/releases/tags/";
+    "https://api.github.com/repos/Zion-TerraNova/3.3-Nirvana/releases/tags/";
+
+/// The release also carries desktop installers and archives. What matches here
+/// replaces the running binary, so only a bare `zion-cli` binary may match.
+fn is_cli_binary(name: &str, platform: &str) -> bool {
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    name.starts_with("zion-cli-") && name.ends_with(platform)
+}
 
 pub async fn run(cmd: UpdateCmd) -> Result<()> {
     match cmd {
@@ -87,15 +94,15 @@ pub async fn run(cmd: UpdateCmd) -> Result<()> {
 
             // Determine platform asset name
             let platform = if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
-                "linux-amd64"
+                "linux-x86_64"
             } else if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
                 "linux-arm64"
             } else if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
-                "darwin-amd64"
+                "macos-x86_64"
             } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
-                "darwin-arm64"
+                "macos-arm64"
             } else if cfg!(target_os = "windows") {
-                "windows-amd64"
+                "windows-x86_64"
             } else {
                 "unknown"
             };
@@ -107,8 +114,7 @@ pub async fn run(cmd: UpdateCmd) -> Result<()> {
             let asset = assets.iter().find(|a| {
                 a["name"]
                     .as_str()
-                    .map(|n| n.contains(platform))
-                    .unwrap_or(false)
+                    .is_some_and(|n| is_cli_binary(n, platform))
             });
 
             let asset = match asset {
@@ -216,4 +222,29 @@ pub async fn run(cmd: UpdateCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cli_binary;
+
+    #[test]
+    fn only_a_bare_cli_binary_replaces_the_running_one() {
+        assert!(is_cli_binary(
+            "zion-cli-v3.3.11-linux-x86_64",
+            "linux-x86_64"
+        ));
+        assert!(is_cli_binary(
+            "zion-cli-v3.3.11-windows-x86_64.exe",
+            "windows-x86_64"
+        ));
+        for other in [
+            "zion-boost-miner-3.3.11-linux-x86_64.AppImage",
+            "zion-miner-3.3.11-linux-x86_64.tar.gz",
+            "zion-cli-v3.3.11-linux-x86_64.tar.gz",
+            "zion-cli-v3.3.11-linux-arm64",
+        ] {
+            assert!(!is_cli_binary(other, "linux-x86_64"), "{other}");
+        }
+    }
 }

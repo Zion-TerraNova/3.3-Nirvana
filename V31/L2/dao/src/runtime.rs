@@ -684,6 +684,12 @@ impl GovernanceRuntime {
         tx_hash: Option<String>,
         delegated: Vec<(String, u64)>,
     ) -> DaoResult<Vote> {
+        // Every path (ZIS, operator, L1 memo) ends here, so this is where
+        // protocol wallets are kept out of the vote.
+        if self.config.is_excluded_voter(&voter) {
+            return Err(DaoError::ExcludedVoter(voter));
+        }
+
         // D6 no-double-count: a delegator whose weight was already consumed
         // by a delegate's vote cannot also cast a direct vote.
         if self
@@ -702,6 +708,7 @@ impl GovernanceRuntime {
             .filter(|(delegator, w)| {
                 *w > 0
                     && *delegator != voter
+                    && !self.config.is_excluded_voter(delegator)
                     && self
                         .delegations
                         .get(delegator.as_str())
@@ -1361,6 +1368,51 @@ mod tests {
         let status = rt.tally_proposal(id).unwrap();
         assert_eq!(status, ProposalStatus::Passed);
         assert!(rt.get_timelock(id).is_some());
+    }
+
+    #[test]
+    fn excluded_wallets_carry_no_weight_directly_or_delegated() {
+        let config = DaoConfig {
+            excluded_voters: vec!["zion1premine".into()],
+            ..DaoConfig::default()
+        };
+        let mut rt = GovernanceRuntime::new(config, 1_000_000_000_000);
+        let id = rt
+            .create_proposal(
+                "T".into(),
+                "D".into(),
+                ProposalType::Parameter {
+                    parameter_name: "quorum_percent".into(),
+                    current_value: "10".into(),
+                    proposed_value: "12".into(),
+                },
+                "zion1member".into(),
+                2_000_000_000_000,
+                100,
+            )
+            .unwrap();
+
+        let refused = rt.cast_vote(id, "zion1premine".into(), VoteChoice::Yes, 9_000_000, None);
+        assert!(matches!(refused, Err(DaoError::ExcludedVoter(_))));
+
+        rt.delegations
+            .insert("zion1premine".into(), "zion1member".into());
+        rt.delegations
+            .insert("zion1friend".into(), "zion1member".into());
+        let vote = rt
+            .cast_vote_with_delegations(
+                id,
+                "zion1member".into(),
+                VoteChoice::Yes,
+                100,
+                None,
+                vec![
+                    ("zion1premine".into(), 9_000_000),
+                    ("zion1friend".into(), 5),
+                ],
+            )
+            .unwrap();
+        assert_eq!(vote.weight, 105);
     }
 
     #[test]

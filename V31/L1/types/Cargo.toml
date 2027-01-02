@@ -10,12 +10,8 @@ description = "Shared ZION primitives used across V31 layers (L1, L2, CLI)."
 serde = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
-sha3 = { workspace = true }
 blake3 = { workspace = true }
-k256 = { workspace = true }
-ed25519-dalek = { workspace = true }
 thiserror = { workspace = true }
-chrono = { workspace = true }
 ripemd = { workspace = true }
 
 [dev-dependencies]

@@ -505,10 +505,7 @@ async fn execute_fee_payout_with(
     let eps = crate::rpc_client::L1Endpoints::from_urls(rpc_addr)
         .ok_or_else(|| anyhow!("invalid L1 RPC URL: {}", rpc_addr))?;
     // Broadcast to all endpoints — mempools are node-local with no relay.
-    let payload = rpc_request(
-        "submitUtxoTransaction",
-        json!({ "transaction": tx_json }),
-    );
+    let payload = rpc_request("submitUtxoTransaction", json!({ "transaction": tx_json }));
     let resp = eps.call_all(&payload).await?;
 
     // `L1Endpoints::call_all` returns the raw envelope — a JSON-RPC `error`
@@ -547,7 +544,8 @@ pub async fn execute_fee_payout(
             key_bytes.len()
         ));
     }
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(key_bytes.as_slice().try_into().unwrap());
+    let signing_key =
+        ed25519_dalek::SigningKey::from_bytes(key_bytes.as_slice().try_into().unwrap());
     execute_fee_payout_with(
         rpc_addr,
         pool_wallet,
@@ -574,11 +572,9 @@ pub async fn execute_fee_payout_hybrid(
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let keypair = zion_core::pqc::HybridKeypair::from_mnemonic(
-        &normalized,
-        zion_core::pqc::Scheme::MlDsa65,
-    )
-    .map_err(|e| anyhow!("invalid pool_wallet_mnemonic: {e}"))?;
+    let keypair =
+        zion_core::pqc::HybridKeypair::from_mnemonic(&normalized, zion_core::pqc::Scheme::MlDsa65)
+            .map_err(|e| anyhow!("invalid pool_wallet_mnemonic: {e}"))?;
     let derived = keypair.address(zion_core::pqc::Network::Mainnet);
     if derived != pool_wallet {
         return Err(anyhow!(
@@ -647,6 +643,7 @@ async fn fetch_pool_utxos(
 ///
 /// Retries failed payouts every `retry_interval` until success or
 /// `max_retries` exceeded. On permanent failure, logs an alert.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_deferred_payout_processor(
     queue: DeferredPayoutQueue,
     config: DeferredPayoutConfig,
@@ -731,16 +728,20 @@ pub fn spawn_deferred_payout_processor(
             let wallet_is_hybrid = pool_wallet
                 .as_deref()
                 .is_some_and(|w| w.starts_with("zpq1"));
-            let (rpc, wallet, legacy_key_hex, hybrid_key) =
-                match (&rpc_addr, &pool_wallet, &signing_key_hex, &hybrid_signing_key) {
-                    (Some(r), Some(w), _, Some(h)) if wallet_is_hybrid => {
-                        (r.clone(), w.clone(), None, Some(Arc::clone(h)))
-                    }
-                    (Some(r), Some(w), Some(k), _) if !wallet_is_hybrid => {
-                        (r.clone(), w.clone(), Some(k.clone()), None)
-                    }
-                    _ => continue,
-                };
+            let (rpc, wallet, legacy_key_hex, hybrid_key) = match (
+                &rpc_addr,
+                &pool_wallet,
+                &signing_key_hex,
+                &hybrid_signing_key,
+            ) {
+                (Some(r), Some(w), _, Some(h)) if wallet_is_hybrid => {
+                    (r.clone(), w.clone(), None, Some(Arc::clone(h)))
+                }
+                (Some(r), Some(w), Some(k), _) if !wallet_is_hybrid => {
+                    (r.clone(), w.clone(), Some(k.clone()), None)
+                }
+                _ => continue,
+            };
 
             // Attempt to re-execute the payout
             use zion_core::v31_wallet::BatchRecipient;
@@ -757,11 +758,9 @@ pub fn spawn_deferred_payout_processor(
                     let signing_key = match legacy_key_hex.as_deref() {
                         None => None,
                         Some(key) => match hex::decode(key.trim_start_matches("0x")) {
-                            Ok(b) if b.len() == 32 => Some(
-                                ed25519_dalek::SigningKey::from_bytes(
-                                    b.as_slice().try_into().unwrap(),
-                                ),
-                            ),
+                            Ok(b) if b.len() == 32 => Some(ed25519_dalek::SigningKey::from_bytes(
+                                b.as_slice().try_into().unwrap(),
+                            )),
                             _ => {
                                 warn!("deferred_payout: invalid signing key");
                                 continue;
@@ -795,8 +794,7 @@ pub fn spawn_deferred_payout_processor(
                                 "submitUtxoTransaction",
                                 json!({ "transaction": tx_json }),
                             );
-                            match eps.call_all(&payload).await
-                            {
+                            match eps.call_all(&payload).await {
                                 Ok(resp) => {
                                     // `L1Endpoints::call` returns the raw
                                     // envelope — a JSON-RPC `error` field
@@ -1222,7 +1220,10 @@ mod tests {
         assert_eq!(disk.len(), 1, "P0-A6: parked claim must be persisted");
         assert_eq!(disk[0].height, 4242);
         assert_eq!(disk[0].payouts[0].amount, 12_345_678);
-        assert_eq!(notifications, 5, "unit handler notifies on each call; loop gates once");
+        assert_eq!(
+            notifications, 5,
+            "unit handler notifies on each call; loop gates once"
+        );
     }
 
     #[test]
@@ -1501,11 +1502,9 @@ mod tests {
     fn deferred_batch_supports_qzion_hybrid_wallet_and_recipients() {
         let mnemonic =
             "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let keypair = zion_core::pqc::HybridKeypair::from_mnemonic(
-            mnemonic,
-            zion_core::pqc::Scheme::MlDsa65,
-        )
-        .unwrap();
+        let keypair =
+            zion_core::pqc::HybridKeypair::from_mnemonic(mnemonic, zion_core::pqc::Scheme::MlDsa65)
+                .unwrap();
         let wallet = keypair.address(zion_core::pqc::Network::Mainnet);
         let script = zion_core::pqc::hybrid_output_script(
             zion_core::pqc::Network::Mainnet,
@@ -1533,7 +1532,11 @@ mod tests {
             .expect("hybrid batch");
         assert_eq!(built.transaction.inputs[0].witness.len(), 5_363);
         assert_eq!(built.transaction.outputs.len(), 2);
-        assert!(built.transaction.outputs.iter().all(|o| o.script.len() == 33));
+        assert!(built
+            .transaction
+            .outputs
+            .iter()
+            .all(|o| o.script.len() == 33));
         assert_eq!(built.transaction.outputs[0].script[0], 0x02);
 
         // Legacy source paying a QZION recipient also gets the 0x02 script.

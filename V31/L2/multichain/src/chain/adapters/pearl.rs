@@ -239,6 +239,9 @@ mod tests {
     /// wallet created via `--createfromfile` with the same BIP39 phrase).
     /// Pins both the BIP86 path (`m/86'/808276'/0'/0/i`) and our bech32m
     /// encoding against the real wallet implementation.
+    ///
+    /// The phrase is public and known to sweeper bots: never fund it. It stays
+    /// because the expected addresses come from that wallet, not from our code.
     #[test]
     fn keyring_matches_oyster_vectors() {
         let mnemonic =

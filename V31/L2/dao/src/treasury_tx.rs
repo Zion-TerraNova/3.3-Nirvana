@@ -247,6 +247,7 @@ pub fn build_unsigned_spec(
 }
 
 /// Treasury execution signer selected from the source address generation.
+#[allow(clippy::large_enum_variant)] // vzniká jednou za podpis, Box by nic neušetřil
 pub enum TreasurySigner {
     /// Legacy Ed25519 key for `zion1…` treasury UTXOs.
     Legacy(ed25519_dalek::SigningKey),

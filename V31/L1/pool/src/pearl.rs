@@ -738,9 +738,11 @@ mod tests {
         let mut padded = data.to_vec();
         padded.resize(data.len().div_ceil(PEARL_CHUNK_LEN) * PEARL_CHUNK_LEN, 0);
         let chunks: Vec<[u8; 32]> = padded
-            .chunks_exact(PEARL_CHUNK_LEN)
+            .as_chunks::<PEARL_CHUNK_LEN>()
+            .0
+            .iter()
             .enumerate()
-            .map(|(i, c)| chunk_cv(c.try_into().unwrap(), i as u64, key))
+            .map(|(i, c)| chunk_cv(c, i as u64, key))
             .collect();
         let mut layers = vec![chunks];
         while layers.last().unwrap().len() > 2 {

@@ -41,7 +41,7 @@ cargo build --release --locked -p zion-core --bin zion-node
 ./target/release/zion-node --help
 ```
 
-Ve veřejném exportu je výchozí bootstrap fallback upraven na aktuální veřejný seed `207.180.217.100:8335` (původní EDGE1 adresa je mimo provoz). Peer lze vždy zadat explicitně přes `--peer <host>:8335` (viz `zion-node --help`). P2P port `8335` nesmí být lokálně blokovaný firewallem; inicializace a replay stavu může trvat desítky minut. Aktivační výšky mainnetu: `pqc_activation_height` = 167 000, soft fork 13 100, node reward 182 000.
+Na hlavní síti stačí uzel spustit bez dalšího nastavení. Sám se připojí na veřejný seed `207.180.217.100:8335` a zná aktivační výšky mainnetu (soft fork 13 100, QZION 167 000, nové role adresy 167 185, node reward 182 000). Vlastní peer zadáš přes `--peer <host>:8335` nebo `ZION_SEED_PEERS`; hodnota `ZION_SEED_PEERS=none` výchozí peer vypne. Uzel potřebuje odchozí spojení na TCP `8335`. Bloky stahuje po dávkách 500 a každý ověřuje, první synchronizace proto trvá hodiny.
 
 ## 3. Desktop klient (Electron, Public + VIP)
 

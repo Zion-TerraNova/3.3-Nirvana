@@ -451,52 +451,128 @@ impl PearlFastPlan {
         let mc_bytes = mk.div_ceil(1024).max(nk.div_ceil(1024)) * 32;
 
         let mut off = 0usize;
-        let l_mata = 0usize; off = pearl_align64(off + mk);
-        let l_matb = off; off = pearl_align64(off + nk);
-        let l_na = off; off = pearl_align64(off + mk);
-        let l_nb = off; off = pearl_align64(off + nk);
-        let l_cva = off; off = pearl_align64(off + mc_bytes);
-        let l_cvb = off; off = pearl_align64(off + mc_bytes);
-        let l_ta = off; off = pearl_align64(off + mc_bytes);
-        let l_tb = off; off = pearl_align64(off + mc_bytes);
-        let l_roots = off; off = pearl_align64(off + 128);
-        let l_eal = off; off = pearl_align64(off + m * rank);
-        let l_ebr = off; off = pearl_align64(off + n * rank);
-        let l_pa = off; off = pearl_align64(off + k * 8);
-        let l_pb = off; off = pearl_align64(off + k * 8);
-        let l_labels = off; off = pearl_align64(off + 64);
+        let l_mata = 0usize;
+        off = pearl_align64(off + mk);
+        let l_matb = off;
+        off = pearl_align64(off + nk);
+        let l_na = off;
+        off = pearl_align64(off + mk);
+        let l_nb = off;
+        off = pearl_align64(off + nk);
+        let l_cva = off;
+        off = pearl_align64(off + mc_bytes);
+        let l_cvb = off;
+        off = pearl_align64(off + mc_bytes);
+        let l_ta = off;
+        off = pearl_align64(off + mc_bytes);
+        let l_tb = off;
+        off = pearl_align64(off + mc_bytes);
+        let l_roots = off;
+        off = pearl_align64(off + 128);
+        let l_eal = off;
+        off = pearl_align64(off + m * rank);
+        let l_ebr = off;
+        off = pearl_align64(off + n * rank);
+        let l_pa = off;
+        off = pearl_align64(off + k * 8);
+        let l_pb = off;
+        off = pearl_align64(off + k * 8);
+        let l_labels = off;
+        off = pearl_align64(off + 64);
         let slot_stride = pearl_align64(off);
 
         let layout: Vec<u32> = vec![
-            l_mata as u32, l_matb as u32, l_na as u32, l_nb as u32,
-            l_cva as u32, l_cvb as u32, l_ta as u32, l_tb as u32,
-            l_roots as u32, l_eal as u32, l_ebr as u32, l_pa as u32,
-            l_pb as u32, slot_stride as u32, l_labels as u32,
+            l_mata as u32,
+            l_matb as u32,
+            l_na as u32,
+            l_nb as u32,
+            l_cva as u32,
+            l_cvb as u32,
+            l_ta as u32,
+            l_tb as u32,
+            l_roots as u32,
+            l_eal as u32,
+            l_ebr as u32,
+            l_pa as u32,
+            l_pb as u32,
+            slot_stride as u32,
+            l_labels as u32,
         ];
 
         let arena: Buffer<u8> = Buffer::builder()
-            .queue(q.clone()).len(slot_stride * slots).fill_val(0u8).build()?;
+            .queue(q.clone())
+            .len(slot_stride * slots)
+            .fill_val(0u8)
+            .build()?;
         for s in 0..slots {
             let base = s * slot_stride + l_labels;
-            arena.write(&input.seed_label_a[..]).offset(base).len(32).enq()?;
-            arena.write(&input.seed_label_b[..]).offset(base + 32).len(32).enq()?;
+            arena
+                .write(&input.seed_label_a[..])
+                .offset(base)
+                .len(32)
+                .enq()?;
+            arena
+                .write(&input.seed_label_b[..])
+                .offset(base + 32)
+                .len(32)
+                .enq()?;
         }
 
         let meta: Buffer<u8> = Buffer::builder()
-            .queue(q.clone()).len(64 * slots).fill_val(0u8).build()?;
-        let job_key: Buffer<u8> = Buffer::builder().queue(q.clone()).len(32).copy_host_slice(&input.job_key).build()?;
-        let target: Buffer<u8> = Buffer::builder().queue(q.clone()).len(32).copy_host_slice(&input.target).build()?;
-        let row_off: Buffer<u32> = Buffer::builder().queue(q.clone()).len(input.row_offsets.len()).copy_host_slice(input.row_offsets).build()?;
-        let col_off: Buffer<u32> = Buffer::builder().queue(q.clone()).len(input.col_offsets.len()).copy_host_slice(input.col_offsets).build()?;
-        let rows_base: Buffer<u32> = Buffer::builder().queue(q.clone()).len(input.rows_base.len()).copy_host_slice(input.rows_base).build()?;
-        let cols_base: Buffer<u32> = Buffer::builder().queue(q.clone()).len(input.cols_base.len()).copy_host_slice(input.cols_base).build()?;
-        let layout_buf: Buffer<u32> = Buffer::builder().queue(q.clone()).len(layout.len()).copy_host_slice(&layout).build()?;
+            .queue(q.clone())
+            .len(64 * slots)
+            .fill_val(0u8)
+            .build()?;
+        let job_key: Buffer<u8> = Buffer::builder()
+            .queue(q.clone())
+            .len(32)
+            .copy_host_slice(&input.job_key)
+            .build()?;
+        let target: Buffer<u8> = Buffer::builder()
+            .queue(q.clone())
+            .len(32)
+            .copy_host_slice(&input.target)
+            .build()?;
+        let row_off: Buffer<u32> = Buffer::builder()
+            .queue(q.clone())
+            .len(input.row_offsets.len())
+            .copy_host_slice(input.row_offsets)
+            .build()?;
+        let col_off: Buffer<u32> = Buffer::builder()
+            .queue(q.clone())
+            .len(input.col_offsets.len())
+            .copy_host_slice(input.col_offsets)
+            .build()?;
+        let rows_base: Buffer<u32> = Buffer::builder()
+            .queue(q.clone())
+            .len(input.rows_base.len())
+            .copy_host_slice(input.rows_base)
+            .build()?;
+        let cols_base: Buffer<u32> = Buffer::builder()
+            .queue(q.clone())
+            .len(input.cols_base.len())
+            .copy_host_slice(input.cols_base)
+            .build()?;
+        let layout_buf: Buffer<u32> = Buffer::builder()
+            .queue(q.clone())
+            .len(layout.len())
+            .copy_host_slice(&layout)
+            .build()?;
 
         let k_steps = Kernel::builder()
-            .queue(q.clone()).program(program).name("pearl_fused_s16")
-            .arg(&arena).arg(&layout_buf).arg(&job_key).arg(&meta)
-            .arg(input.nonce).arg(slots as u32)
-            .arg(m as u32).arg(n as u32).arg(k as u32).arg(rank as u32)
+            .queue(q.clone())
+            .program(program)
+            .name("pearl_fused_s16")
+            .arg(&arena)
+            .arg(&layout_buf)
+            .arg(&job_key)
+            .arg(&meta)
+            .arg(input.nonce)
+            .arg(slots as u32)
+            .arg(m as u32)
+            .arg(n as u32)
+            .arg(k as u32)
+            .arg(rank as u32)
             .arg(if salted { 1u32 } else { 0u32 })
             .build()?;
 
@@ -504,11 +580,22 @@ impl PearlFastPlan {
         let nro_groups = (input.row_offsets.len() / 16) as u32;
         let tile_groups = nro_groups * col_groups;
         let k_gemm = Kernel::builder()
-            .queue(q.clone()).program(program).name("pearl_gemm_batch")
-            .arg(&arena).arg(&layout_buf).arg(&target).arg(&meta)
-            .arg(&row_off).arg(&col_off).arg(&rows_base).arg(&cols_base)
-            .arg(input.col_offsets.len() as u32).arg(col_groups)
-            .arg(tile_groups).arg(slots as u32).arg(k as u32)
+            .queue(q.clone())
+            .program(program)
+            .name("pearl_gemm_batch")
+            .arg(&arena)
+            .arg(&layout_buf)
+            .arg(&target)
+            .arg(&meta)
+            .arg(&row_off)
+            .arg(&col_off)
+            .arg(&rows_base)
+            .arg(&cols_base)
+            .arg(input.col_offsets.len() as u32)
+            .arg(col_groups)
+            .arg(tile_groups)
+            .arg(slots as u32)
+            .arg(k as u32)
             .build()?;
 
         Ok(Self {
@@ -554,15 +641,24 @@ impl ExtGpuMiner {
             for i in 0..batch.max(1) {
                 let sub = PearlPouwNativeInput {
                     nonce: input.nonce.wrapping_add(i as u64),
-                    m: input.m, n: input.n, k: input.k, rank: input.rank,
-                    job_key: input.job_key, target: input.target,
-                    row_offsets: input.row_offsets, col_offsets: input.col_offsets,
-                    rows_base: input.rows_base, cols_base: input.cols_base,
-                    seed_label_a: input.seed_label_a, seed_label_b: input.seed_label_b,
+                    m: input.m,
+                    n: input.n,
+                    k: input.k,
+                    rank: input.rank,
+                    job_key: input.job_key,
+                    target: input.target,
+                    row_offsets: input.row_offsets,
+                    col_offsets: input.col_offsets,
+                    rows_base: input.rows_base,
+                    cols_base: input.cols_base,
+                    seed_label_a: input.seed_label_a,
+                    seed_label_b: input.seed_label_b,
                     seed_derivation: input.seed_derivation,
                 };
                 if let Some(r) = self.pearl_pouw_mine_native(&sub)? {
-                    first = Some(r); done += 1; break;
+                    first = Some(r);
+                    done += 1;
+                    break;
                 }
                 done += 1;
             }
@@ -577,8 +673,10 @@ impl ExtGpuMiner {
         let salted = input.seed_derivation == PearlSeedDerivation::Salted;
         let dims = (input.m, input.n, input.k, input.rank);
         let max_slots = std::env::var("ZION_PEARL_OCL_SLOTS")
-            .ok().and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(32).clamp(4, 128);
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(32)
+            .clamp(4, 128);
         let desired = batch.min(max_slots).max(1);
 
         // (Re)build arena when dims or desired slot count changed; on OOM halve slots.
@@ -591,10 +689,18 @@ impl ExtGpuMiner {
             let mut built = None;
             loop {
                 match PearlFastPlan::new(&q, &program, input, want, salted) {
-                    Ok(p) => { built = Some(p); break; }
+                    Ok(p) => {
+                        built = Some(p);
+                        break;
+                    }
                     Err(e) if want > 2 => {
                         want /= 2;
-                        crate::ext_warn!("pearl fast arena alloc failed ({} slots), retrying {} slots: {}", want * 2, want, e);
+                        crate::ext_warn!(
+                            "pearl fast arena alloc failed ({} slots), retrying {} slots: {}",
+                            want * 2,
+                            want,
+                            e
+                        );
                     }
                     Err(e) => return Err(e),
                 }
@@ -605,10 +711,8 @@ impl ExtGpuMiner {
             p.target.write(&input.target[..]).enq()?;
         }
 
-
         let plan = self.pearl_fast_plan.as_ref().unwrap();
-        plan.k_steps
-            .set_arg(10, if salted { 1u32 } else { 0u32 })?;
+        plan.k_steps.set_arg(10, if salted { 1u32 } else { 0u32 })?;
         let slots = plan.slots;
         let mk = input.m * input.k;
         let nk = input.n * input.k;
@@ -627,13 +731,15 @@ impl ExtGpuMiner {
             let t_grp0 = std::time::Instant::now();
             plan.k_steps.set_arg(4, cursor)?;
             unsafe {
-                plan.k_steps.cmd()
+                plan.k_steps
+                    .cmd()
                     .global_work_size(group * 256)
                     .local_work_size(256)
                     .enq()?;
             }
             unsafe {
-                plan.k_gemm.cmd()
+                plan.k_gemm
+                    .cmd()
                     .global_work_size(group * tile_groups * 128)
                     .local_work_size(128)
                     .enq()?;
@@ -654,11 +760,17 @@ impl ExtGpuMiner {
             for s in 0..group {
                 let base = s * 64;
                 let found = u32::from_le_bytes([
-                    meta_host[base], meta_host[base + 1], meta_host[base + 2], meta_host[base + 3],
+                    meta_host[base],
+                    meta_host[base + 1],
+                    meta_host[base + 2],
+                    meta_host[base + 3],
                 ]);
                 if found != 0 {
                     let tile = u32::from_le_bytes([
-                        meta_host[base + 4], meta_host[base + 5], meta_host[base + 6], meta_host[base + 7],
+                        meta_host[base + 4],
+                        meta_host[base + 5],
+                        meta_host[base + 6],
+                        meta_host[base + 7],
                     ]);
                     let mut hash = [0u8; 32];
                     hash.copy_from_slice(&meta_host[base + 16..base + 48]);
@@ -675,13 +787,25 @@ impl ExtGpuMiner {
                 let mut raw_b = vec![0u8; nk];
                 // Read matrix_a / matrix_bt directly from arena byte slices.
                 // matrix_a is at byte offset 0 of each slot slice.
-                plan.arena.read(&mut raw_a[..]).offset(slot_byte_off).len(mk).enq()?;
+                plan.arena
+                    .read(&mut raw_a[..])
+                    .offset(slot_byte_off)
+                    .len(mk)
+                    .enq()?;
                 // matrix_b offset stored via layout[1] — compute with align64(mk)
                 let off_matb = pearl_align64(mk);
-                plan.arena.read(&mut raw_b[..]).offset(slot_byte_off + off_matb).len(nk).enq()?;
+                plan.arena
+                    .read(&mut raw_b[..])
+                    .offset(slot_byte_off + off_matb)
+                    .len(nk)
+                    .enq()?;
                 q.finish()?;
-                for i in 0..mk { matrix_a[i] = raw_a[i] as i8; }
-                for i in 0..nk { matrix_bt[i] = raw_b[i] as i8; }
+                for i in 0..mk {
+                    matrix_a[i] = raw_a[i] as i8;
+                }
+                for i in 0..nk {
+                    matrix_bt[i] = raw_b[i] as i8;
+                }
                 return Ok((
                     Some(PearlPouwNativeResult {
                         tile_index: tile_idx as u32,
@@ -10432,11 +10556,13 @@ mod pearl_gpu_kat {
                 let row_off = row_offsets[r.tile_index as usize / nco];
                 let col_off = col_offsets[r.tile_index as usize % nco];
                 let expected = tile_jackpot_ref(
-                    r.nonce, m, n, k, rank, &job_key, row_off, col_off, &rows_base, &cols_base, salted,
+                    r.nonce, m, n, k, rank, &job_key, row_off, col_off, &rows_base, &cols_base,
+                    salted,
                 );
                 assert_eq!(
                     r.jackpot_hash, expected,
-                    "fast batch jackpot mismatch (salted={salted}, tile={})", r.tile_index
+                    "fast batch jackpot mismatch (salted={salted}, tile={})",
+                    r.tile_index
                 );
             }
         }

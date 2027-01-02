@@ -128,9 +128,9 @@ impl NodeConfig {
             pool_bind: PeerEndpoint::new("0.0.0.0", 8444),
             websocket_bind: PeerEndpoint::new("0.0.0.0", 8445),
             seed_peers: vec![
-                // 3.0.4 canonical mainnet server (public P2P entrypoint).
-                // Old Edge (127.0.0.2) decommissioned 2026-07-07 hard reset.
-                PeerEndpoint::new("207.180.217.100", 8333),
+                // EDGE2, the only production host (EDGE1 retired 2026-12-17).
+                // Its public P2P port is 8335, not the 8333 default.
+                PeerEndpoint::new("207.180.217.100", 8335),
                 // Local fallback for same-machine or LAN bootstrap
                 PeerEndpoint::new("127.0.0.1", 8333),
             ],

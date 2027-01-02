@@ -21,6 +21,8 @@ ACTIVE_PREFIXES = ("apps/", "services/", "packages/", "clients/", "infra/", "scr
 MAX_BYTES = 5 * 1024 * 1024
 ALLOWED = {
     ("apps/ops/test/repair.test.ts", "private-key"),
+    # veřejný testovací vektor z RFC 6238, žádný skutečný klíč
+    ("apps/lumi2/src/lib/totp.test.ts", "generic-api-key"),
     ("apps/portal/src/lib/keystore.ts", "generic-api-key"),
     ("apps/portal/src/lib/market.ts", "generic-api-key"),
     # port portálu — veřejné adresy tokenů, ne credential

@@ -11,7 +11,7 @@
 
 #[inline]
 fn rotl(x: u64, b: u64) -> u64 {
-    (x << b) | (x >> (64 - b))
+    x.rotate_left(b as u32)
 }
 
 macro_rules! sip_round {

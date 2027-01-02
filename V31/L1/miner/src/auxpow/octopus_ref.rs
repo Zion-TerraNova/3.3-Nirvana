@@ -29,7 +29,7 @@ fn fnv64(x: u64, y: u64) -> u64 {
 
 #[inline]
 fn rotl(x: u64, b: u64) -> u64 {
-    (x << b) | (x >> (64 - b))
+    x.rotate_left(b as u32)
 }
 
 struct SipHasher {

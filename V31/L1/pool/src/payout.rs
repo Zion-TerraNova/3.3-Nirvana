@@ -233,9 +233,7 @@ impl PayoutSweeper {
                     zion_core::pqc::Scheme::MlDsa87 => 4_627,
                 }
                 + 70;
-            base_size
-                + utxos.len() * witness_len
-                + (hybrid_recipients + 1) * 39
+            base_size + utxos.len() * witness_len + (hybrid_recipients + 1) * 39
         } else {
             // Even a legacy pool wallet paying a `zpq1m65…` miner needs the
             // 39-byte hybrid output surcharge in the fee floor.
@@ -684,7 +682,8 @@ mod tests {
             p.pending_payouts.push((777, payout_entry));
             assert!(p.persist_payout_ledger());
         }
-        let ledger_path = std::path::PathBuf::from(format!("{}.payouts.json", state_path.display()));
+        let ledger_path =
+            std::path::PathBuf::from(format!("{}.payouts.json", state_path.display()));
         (
             PayoutSweeper::new(pool.clone(), Duration::from_secs(3600)),
             pool,
@@ -708,13 +707,19 @@ mod tests {
     #[tokio::test]
     async fn payout_sweep_requeues_on_utxo_fetch_failure() {
         let addr = spawn_rpc_mock(|req| match req["method"].as_str() {
-            Some("getChainInfo") => json!({"jsonrpc":"2.0","id":1,"result":{"chain_height":200_000}}),
+            Some("getChainInfo") => {
+                json!({"jsonrpc":"2.0","id":1,"result":{"chain_height":200_000}})
+            }
             _ => json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rpc down"}}),
         })
         .await;
         let (sweeper, pool, ledger_path) = test_sweeper(addr, None, sample_payout(10_000_000));
         let result = sweeper.sweep().await;
-        assert!(result.is_err(), "sweep returned Ok, pending={:?}", pool.lock().unwrap().pending_payouts);
+        assert!(
+            result.is_err(),
+            "sweep returned Ok, pending={:?}",
+            pool.lock().unwrap().pending_payouts
+        );
 
         let p = pool.lock().unwrap();
         assert_eq!(p.pending_payouts.len(), 1, "P0-A5: payout must be requeued");
@@ -745,8 +750,12 @@ mod tests {
             })
             .collect();
         let addr = spawn_rpc_mock(move |req| match req["method"].as_str() {
-            Some("getChainInfo") => json!({"jsonrpc":"2.0","id":1,"result":{"chain_height":200_000}}),
-            Some("getUtxos") => json!({"jsonrpc":"2.0","id":1,"result":{"count":utxos.len(),"utxos":utxos}}),
+            Some("getChainInfo") => {
+                json!({"jsonrpc":"2.0","id":1,"result":{"chain_height":200_000}})
+            }
+            Some("getUtxos") => {
+                json!({"jsonrpc":"2.0","id":1,"result":{"count":utxos.len(),"utxos":utxos}})
+            }
             _ => json!({"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"should not submit"}}),
         })
         .await;
@@ -755,11 +764,11 @@ mod tests {
             zion_core::pqc::Scheme::MlDsa65,
         )
         .unwrap();
-        let (sweeper, pool, ledger_path) =
-            test_sweeper(addr, Some(key), sample_payout(10_000_000));
+        let (sweeper, pool, ledger_path) = test_sweeper(addr, Some(key), sample_payout(10_000_000));
         let err = sweeper.sweep().await.unwrap_err();
         assert!(
-            err.to_string().contains("too many inputs") || err.to_string().contains("failed to build"),
+            err.to_string().contains("too many inputs")
+                || err.to_string().contains("failed to build"),
             "expected build failure, got: {err}"
         );
         let p = pool.lock().unwrap();

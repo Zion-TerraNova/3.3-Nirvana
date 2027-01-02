@@ -7,6 +7,10 @@
 
 #![allow(dead_code, unexpected_cfgs)] // V3 ported modules — used when fully integrated
 
+// `equihash` používají jen `gpu-opencl` a pomocné binárky. Bez tohoto řádku ho
+// cargo ve výchozím sestavení hlásí jako nepoužitou závislost.
+use equihash as _;
+
 pub mod auto_detect;
 pub mod autonomous;
 #[cfg(feature = "auxpow")]

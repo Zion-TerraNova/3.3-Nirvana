@@ -66,17 +66,33 @@ fn main() -> anyhow::Result<()> {
         PEARL_GH_PER_ATTEMPT
     );
 
-
-
     // 1. Fast single attempt
     for n in 0..4u64 {
-        let inp = make_input(&cfg, n, job_key, target, &row_offsets, &col_offsets, &rows_base, &cols_base);
+        let inp = make_input(
+            &cfg,
+            n,
+            job_key,
+            target,
+            &row_offsets,
+            &col_offsets,
+            &rows_base,
+            &cols_base,
+        );
         let _ = miner.pearl_pouw_mine_fast(&inp)?;
     }
     let t0 = Instant::now();
     let mut n = 0u64;
     while t0.elapsed().as_secs_f64() < 4.0 {
-        let inp = make_input(&cfg, 100 + n, job_key, target, &row_offsets, &col_offsets, &rows_base, &cols_base);
+        let inp = make_input(
+            &cfg,
+            100 + n,
+            job_key,
+            target,
+            &row_offsets,
+            &col_offsets,
+            &rows_base,
+            &cols_base,
+        );
         let _ = miner.pearl_pouw_mine_fast(&inp)?;
         n += 1;
     }
@@ -92,13 +108,31 @@ fn main() -> anyhow::Result<()> {
     // 2. Fast batched
     for &bs in &[4usize, 8, 16, 32, 64] {
         {
-            let inp = make_input(&cfg, 50_000, job_key, target, &row_offsets, &col_offsets, &rows_base, &cols_base);
+            let inp = make_input(
+                &cfg,
+                50_000,
+                job_key,
+                target,
+                &row_offsets,
+                &col_offsets,
+                &rows_base,
+                &cols_base,
+            );
             let _ = miner.pearl_pouw_mine_fast_batch(&inp, bs)?;
         }
         let t0 = Instant::now();
         let mut done = 0u64;
         while t0.elapsed().as_secs_f64() < 5.0 {
-            let inp = make_input(&cfg, 100_000 + done, job_key, target, &row_offsets, &col_offsets, &rows_base, &cols_base);
+            let inp = make_input(
+                &cfg,
+                100_000 + done,
+                job_key,
+                target,
+                &row_offsets,
+                &col_offsets,
+                &rows_base,
+                &cols_base,
+            );
             let (_, ran) = miner.pearl_pouw_mine_fast_batch(&inp, bs)?;
             done += ran as u64;
         }
@@ -124,13 +158,40 @@ fn main() -> anyhow::Result<()> {
             t[0] = 0x04;
             t
         };
-        let inp = make_input(&cfg, nonce, job_key, easy_target, &row_offsets, &col_offsets, &rows_base, &cols_base);
-        let r = miner.pearl_pouw_mine_fast(&inp)?.expect("easy target must hit");
-        let cpu_h = cpu_tile_jackpot(&cfg, r.nonce, r.tile_index, job_key, &row_offsets, &col_offsets, &rows_base, &cols_base);
-        assert_eq!(r.jackpot_hash, cpu_h, "CPU jackpot mismatch on nonce {} tile {}", r.nonce, r.tile_index);
+        let inp = make_input(
+            &cfg,
+            nonce,
+            job_key,
+            easy_target,
+            &row_offsets,
+            &col_offsets,
+            &rows_base,
+            &cols_base,
+        );
+        let r = miner
+            .pearl_pouw_mine_fast(&inp)?
+            .expect("easy target must hit");
+        let cpu_h = cpu_tile_jackpot(
+            &cfg,
+            r.nonce,
+            r.tile_index,
+            job_key,
+            &row_offsets,
+            &col_offsets,
+            &rows_base,
+            &cols_base,
+        );
+        assert_eq!(
+            r.jackpot_hash, cpu_h,
+            "CPU jackpot mismatch on nonce {} tile {}",
+            r.nonce, r.tile_index
+        );
         hits += 1;
     }
-    println!("CPU GROUND-TRUTH PARITY: {}/12 returned hits match CPU reference exactly", hits);
+    println!(
+        "CPU GROUND-TRUTH PARITY: {}/12 returned hits match CPU reference exactly",
+        hits
+    );
     Ok(())
 }
 
@@ -141,8 +202,13 @@ fn pcg32_ref(mut s: u64) -> u32 {
 }
 
 fn gen_int7(nonce: u64, index: u32) -> i8 {
-    let st = (nonce ^ ((index as u64) << 32)).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    let st2 = st.wrapping_mul(6364136223846793005).wrapping_add(nonce << 16).wrapping_add(index as u64);
+    let st = (nonce ^ ((index as u64) << 32))
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let st2 = st
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(nonce << 16)
+        .wrapping_add(index as u64);
     ((pcg32_ref(st2) % 129) as i32 - 64) as i8
 }
 
@@ -160,8 +226,12 @@ fn cpu_tile_jackpot(
     let nco = co.len();
     let row_off = ro[tile as usize / nco] as usize;
     let col_off = co[tile as usize % nco] as usize;
-    let a: Vec<u8> = (0..m * k).map(|i| gen_int7(nonce, i as u32) as u8).collect();
-    let bt: Vec<u8> = (0..n * k).map(|i| gen_int7(nonce.wrapping_add(1), i as u32) as u8).collect();
+    let a: Vec<u8> = (0..m * k)
+        .map(|i| gen_int7(nonce, i as u32) as u8)
+        .collect();
+    let bt: Vec<u8> = (0..n * k)
+        .map(|i| gen_int7(nonce.wrapping_add(1), i as u32) as u8)
+        .collect();
     let ha = *blake3::keyed_hash(&job_key, &a).as_bytes();
     let hb = *blake3::keyed_hash(&job_key, &bt).as_bytes();
     // Salted v3 bind
@@ -189,14 +259,21 @@ fn cpu_tile_jackpot(
         *blake3::keyed_hash(key, &m64).as_bytes()
     };
     let e_row = |i: usize, key: &[u8; 32], label: &[u8; 32]| -> Vec<i32> {
-        (0..rank).map(|c| {
-            let h = get_rh((i * rank + c) / 32, label, key, 0);
-            ((h[(i * rank + c) % 32] & 63) as i32 - 32)
-        }).collect()
+        (0..rank)
+            .map(|c| {
+                let h = get_rh((i * rank + c) / 32, label, key, 0);
+                ((h[(i * rank + c) % 32] & 63) as i32 - 32)
+            })
+            .collect()
     };
     let perm = |l: usize, key: &[u8; 32], label: &[u8; 32]| -> (usize, usize) {
         let h = get_rh(l / 8, label, key, 1);
-        let u = u32::from_le_bytes([h[(l % 8) * 4], h[(l % 8) * 4 + 1], h[(l % 8) * 4 + 2], h[(l % 8) * 4 + 3]]) as usize;
+        let u = u32::from_le_bytes([
+            h[(l % 8) * 4],
+            h[(l % 8) * 4 + 1],
+            h[(l % 8) * 4 + 2],
+            h[(l % 8) * 4 + 3],
+        ]) as usize;
         let f = u & (rank - 1);
         let s = f ^ (1 + (((rank - 1) as u64 * u as u64) >> 32) as usize);
         (f, s)
@@ -217,7 +294,8 @@ fn cpu_tile_jackpot(
         let er = e_row(bc, &b_seed, &input_label_b());
         for l in 0..k {
             let (f, s) = perm(l, &b_seed, &input_label_b());
-            b2[v][l] = gen_int7(nonce.wrapping_add(1), (bc * k + l) as u32) as i32 + (er[f] - er[s]);
+            b2[v][l] =
+                gen_int7(nonce.wrapping_add(1), (bc * k + l) as u32) as i32 + (er[f] - er[s]);
         }
     }
     let mut jw = [0u32; 16];
@@ -234,15 +312,23 @@ fn cpu_tile_jackpot(
             }
         }
         let mut x = 0u32;
-        for &t in &tile_acc { x ^= t as u32; }
+        for &t in &tile_acc {
+            x ^= t as u32;
+        }
         let tid = (ll / rank - 1) % 16;
         jw[tid] = jw[tid].rotate_left(13) ^ x;
         ll += rank;
     }
     let mut jmsg = [0u8; 64];
-    for (i, w) in jw.iter().enumerate() { jmsg[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes()); }
+    for (i, w) in jw.iter().enumerate() {
+        jmsg[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
     *blake3::keyed_hash(&a_seed, &jmsg).as_bytes()
 }
 
-fn input_label_a() -> [u8; 32] { PEARL_SEED_LABEL_A }
-fn input_label_b() -> [u8; 32] { PEARL_SEED_LABEL_B }
+fn input_label_a() -> [u8; 32] {
+    PEARL_SEED_LABEL_A
+}
+fn input_label_b() -> [u8; 32] {
+    PEARL_SEED_LABEL_B
+}

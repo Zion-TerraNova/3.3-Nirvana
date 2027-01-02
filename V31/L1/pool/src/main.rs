@@ -1092,6 +1092,10 @@ mod tests {
         assert_eq!(cfg.humanitarian_pct, 5);
         assert_eq!(cfg.issobella_pct, 5);
         assert_eq!(cfg.pool_fee_pct, 1);
-        assert_eq!(10u16 / 100, 0, "reason why bps must not be divided into pct");
+        assert_eq!(
+            10u16 / 100,
+            0,
+            "reason why bps must not be divided into pct"
+        );
     }
 }

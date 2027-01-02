@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 /// Canonical V31 mainnet humanitarian fund address.
-pub const DEFAULT_HUMANITARIAN_FUND_ADDRESS: &str = "zpq1m65k4u8lec260a3afnccarvcrtzfsf6e6te823kazpnp9dn2va8w4w0f8pk8u9";
+pub const DEFAULT_HUMANITARIAN_FUND_ADDRESS: &str =
+    "zpq1m65k4u8lec260a3afnccarvcrtzfsf6e6te823kazpnp9dn2va8w4w0f8pk8u9";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FreeWorldConfig {

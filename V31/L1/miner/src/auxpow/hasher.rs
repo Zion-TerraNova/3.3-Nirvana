@@ -1308,7 +1308,10 @@ mod tests {
     fn verushash_is_version_2_3() {
         zion_native_ffi::verushash::init();
         let header: Vec<u8> = (0..VERUS_HEADER_SIZE).map(|i| (i % 251) as u8).collect();
-        assert_eq!(hex::encode(hash_verushash_header(&header)), "14f5647e4bdc5275604b1d837d009f889370d0c51a83008409e397c2b4dc30db");
+        assert_eq!(
+            hex::encode(hash_verushash_header(&header)),
+            "14f5647e4bdc5275604b1d837d009f889370d0c51a83008409e397c2b4dc30db"
+        );
     }
 
     #[test]

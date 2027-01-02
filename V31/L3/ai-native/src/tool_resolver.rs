@@ -108,7 +108,7 @@ pub fn resolve_tool_name(raw: &str, registry: &ToolRegistry) -> Option<String> {
     let mut best: Option<(f64, String)> = None;
     for tool in registry.list() {
         let score =
-            similarity(&normalized, &tool.name).max(structural_score(&normalized, &tool.name));
+            similarity(&normalized, tool.name).max(structural_score(&normalized, tool.name));
         if score >= MIN_SIMILARITY && best.as_ref().is_none_or(|(b, _)| score > *b) {
             best = Some((score, tool.name.to_string()));
         }

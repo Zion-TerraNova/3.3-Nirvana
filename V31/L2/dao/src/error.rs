@@ -29,6 +29,9 @@ pub enum DaoError {
     #[error("Already voted on proposal {0}")]
     AlreadyVoted(String),
 
+    #[error("Address {0} holds protocol funds and cannot vote")]
+    ExcludedVoter(String),
+
     #[error("Voting period ended for proposal {0}")]
     VotingPeriodEnded(String),
 

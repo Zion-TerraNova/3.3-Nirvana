@@ -69,7 +69,7 @@ pub fn snapshot_root(leaves: &[AnchorLeaf]) -> Option<[u8; 32]> {
     let mut level: Vec<[u8; 32]> = leaves.iter().map(leaf_hash).collect();
     level.sort_unstable();
     while level.len() > 1 {
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             let (a, b) = if pair.len() == 2 {
                 (pair[0], pair[1])
@@ -90,7 +90,12 @@ pub fn snapshot_root(leaves: &[AnchorLeaf]) -> Option<[u8; 32]> {
 
 /// Build the anchor memo bytes for a snapshot root + version.
 pub fn anchor_memo(root: &[u8; 32], snapshot_version: u64) -> Vec<u8> {
-    format!("{}{snapshot_version}:{}", ANCHOR_MEMO_PREFIX, hex::encode(root)).into_bytes()
+    format!(
+        "{}{snapshot_version}:{}",
+        ANCHOR_MEMO_PREFIX,
+        hex::encode(root)
+    )
+    .into_bytes()
 }
 
 /// Parse an anchor memo back into `(snapshot_version, root)`.
@@ -165,7 +170,9 @@ mod tests {
         let (version, parsed) = parse_anchor_memo(&memo).unwrap();
         assert_eq!(version, 42);
         assert_eq!(parsed, root);
-        assert!(std::str::from_utf8(&memo).unwrap().starts_with(ANCHOR_MEMO_PREFIX));
+        assert!(std::str::from_utf8(&memo)
+            .unwrap()
+            .starts_with(ANCHOR_MEMO_PREFIX));
     }
 
     #[test]
@@ -175,7 +182,10 @@ mod tests {
         assert!(parse_anchor_memo(b"BRIDGE:eth:0xabc").is_none());
         assert!(parse_anchor_memo(&[0xff, 0xfe]).is_none());
         // 64 hex chars but invalid hex
-        assert!(parse_anchor_memo(b"OASIS-ANCHOR:v1:1:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_none());
+        assert!(parse_anchor_memo(
+            b"OASIS-ANCHOR:v1:1:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        )
+        .is_none());
     }
 
     #[test]

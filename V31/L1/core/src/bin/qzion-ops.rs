@@ -28,14 +28,16 @@ use zion_core::crypto;
 use zion_core::pqc::Network;
 use zion_core::pqc::{HybridKeypair, Scheme};
 use zion_core::v31_wallet::{
-    build_admin_unlock_tx, build_batch_payout, build_hybrid_send_with_memo,
-    build_send_for_network, BatchRecipient, SpendableUtxo,
+    build_admin_unlock_tx, build_batch_payout, build_hybrid_send_with_memo, build_send_for_network,
+    BatchRecipient, SpendableUtxo,
 };
 
 #[derive(Deserialize)]
 struct KeyFile {
     #[serde(default)]
     premine_wallets: Vec<WalletKey>,
+    /// Čte se jen kvůli kontrole tvaru souboru.
+    #[allow(dead_code)]
     #[serde(default)]
     canonical_wallets: Vec<WalletKey>,
     admin_keys: Vec<WalletKey>,
@@ -95,7 +97,9 @@ fn load_wallet_file(path: &str) -> Result<LoadedKey, String> {
     let signing_key = SigningKey::from_bytes(&sk_arr);
     let derived = crypto::derive_address(signing_key.verifying_key().as_bytes());
     if derived != address {
-        return Err(format!("wallet secret derives {derived}, expected {address}"));
+        return Err(format!(
+            "wallet secret derives {derived}, expected {address}"
+        ));
     }
     Ok(LoadedKey {
         address,
@@ -146,15 +150,14 @@ fn parse_utxos(path: &str, owner_override: Option<&str>) -> Result<Vec<Spendable
             .get("tx_hash")
             .and_then(|x| x.as_str())
             .ok_or_else(|| "utxo missing tx_hash".to_string())?;
-        let tx_hash_vec =
-            hex::decode(tx_hash_hex).map_err(|e| format!("bad tx_hash hex: {e}"))?;
+        let tx_hash_vec = hex::decode(tx_hash_hex).map_err(|e| format!("bad tx_hash hex: {e}"))?;
         let tx_hash: [u8; 32] = tx_hash_vec
             .try_into()
             .map_err(|_| "tx_hash must be 32 bytes".to_string())?;
-        let output_index = u
-            .get("output_index")
-            .and_then(|x| x.as_u64())
-            .ok_or_else(|| "utxo missing output_index".to_string())? as u32;
+        let output_index =
+            u.get("output_index")
+                .and_then(|x| x.as_u64())
+                .ok_or_else(|| "utxo missing output_index".to_string())? as u32;
         let amount = u
             .get("amount")
             .and_then(|x| x.as_u64())
@@ -173,10 +176,7 @@ fn parse_utxos(path: &str, owner_override: Option<&str>) -> Result<Vec<Spendable
             }
             _ => Vec::new(),
         };
-        let block_height = u
-            .get("block_height")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
+        let block_height = u.get("block_height").and_then(|x| x.as_u64()).unwrap_or(0);
         let is_coinbase = u
             .get("is_coinbase")
             .and_then(|x| x.as_bool())
@@ -213,7 +213,9 @@ fn run_unlock(args: &[String]) -> Result<(), String> {
     let utxos_path = req_arg(args, "--utxos")?;
     let target = req_arg(args, "--target")?;
     let refund = req_arg(args, "--refund")?;
-    let fee: u64 = req_arg(args, "--fee")?.parse().map_err(|e| format!("bad fee: {e}"))?;
+    let fee: u64 = req_arg(args, "--fee")?
+        .parse()
+        .map_err(|e| format!("bad fee: {e}"))?;
     let reference = arg(args, "--ref");
     let out = req_arg(args, "--out")?;
 
@@ -249,14 +251,8 @@ fn run_unlock(args: &[String]) -> Result<(), String> {
         chosen.push((admin_keys[admin_addr].signing_key.clone(), u.clone()));
     }
 
-    let build = build_admin_unlock_tx(
-        &chosen,
-        &refund,
-        &target,
-        reference.as_deref(),
-        fee,
-    )
-    .map_err(|e| format!("build_admin_unlock_tx failed: {e:?}"))?;
+    let build = build_admin_unlock_tx(&chosen, &refund, &target, reference.as_deref(), fee)
+        .map_err(|e| format!("build_admin_unlock_tx failed: {e:?}"))?;
 
     let tx_json = serde_json::to_value(&build.transaction).map_err(|e| e.to_string())?;
     write_tx(&out, &tx_json)?;
@@ -286,7 +282,9 @@ fn run_sweep(args: &[String]) -> Result<(), String> {
     let utxos_path = req_arg(args, "--utxos")?;
     let from = req_arg(args, "--from")?;
     let to = req_arg(args, "--to")?;
-    let fee: u64 = req_arg(args, "--fee")?.parse().map_err(|e| format!("bad fee: {e}"))?;
+    let fee: u64 = req_arg(args, "--fee")?
+        .parse()
+        .map_err(|e| format!("bad fee: {e}"))?;
     let out = req_arg(args, "--out")?;
 
     let raw = fs::read_to_string(&keys_path).map_err(|e| format!("cannot read keys: {e}"))?;
@@ -348,8 +346,12 @@ fn run_send(args: &[String]) -> Result<(), String> {
     let wallet_path = req_arg(args, "--wallet")?;
     let utxos_path = req_arg(args, "--utxos")?;
     let to = req_arg(args, "--to")?;
-    let amount: u64 = req_arg(args, "--amount")?.parse().map_err(|e| format!("bad amount: {e}"))?;
-    let fee: u64 = req_arg(args, "--fee")?.parse().map_err(|e| format!("bad fee: {e}"))?;
+    let amount: u64 = req_arg(args, "--amount")?
+        .parse()
+        .map_err(|e| format!("bad amount: {e}"))?;
+    let fee: u64 = req_arg(args, "--fee")?
+        .parse()
+        .map_err(|e| format!("bad fee: {e}"))?;
     let out = req_arg(args, "--out")?;
 
     let raw = fs::read_to_string(&wallet_path).map_err(|e| format!("cannot read wallet: {e}"))?;
@@ -371,7 +373,9 @@ fn run_send(args: &[String]) -> Result<(), String> {
     let signing_key = SigningKey::from_bytes(&sk_arr);
     let derived = crypto::derive_address(signing_key.verifying_key().as_bytes());
     if derived != address {
-        return Err(format!("wallet secret derives {derived}, expected {address}"));
+        return Err(format!(
+            "wallet secret derives {derived}, expected {address}"
+        ));
     }
 
     let utxos = parse_utxos(&utxos_path, Some(&address))?;
@@ -419,7 +423,9 @@ fn load_hybrid_wallet(path: &str) -> Result<(HybridKeypair, String), String> {
         .map_err(|e| format!("invalid wallet mnemonic: {e}"))?;
     let derived = keypair.address(Network::Mainnet);
     if derived != address {
-        return Err(format!("wallet mnemonic derives {derived}, expected {address}"));
+        return Err(format!(
+            "wallet mnemonic derives {derived}, expected {address}"
+        ));
     }
     Ok((keypair, address))
 }
@@ -520,7 +526,9 @@ fn run_batch_send(args: &[String]) -> Result<(), String> {
     let wallet_path = req_arg(args, "--wallet")?;
     let utxos_path = req_arg(args, "--utxos")?;
     let recipients_path = req_arg(args, "--recipients")?;
-    let fee: u64 = req_arg(args, "--fee")?.parse().map_err(|e| format!("bad fee: {e}"))?;
+    let fee: u64 = req_arg(args, "--fee")?
+        .parse()
+        .map_err(|e| format!("bad fee: {e}"))?;
     let out = req_arg(args, "--out")?;
 
     let raw = fs::read_to_string(&wallet_path).map_err(|e| format!("cannot read wallet: {e}"))?;
@@ -541,13 +549,19 @@ fn run_batch_send(args: &[String]) -> Result<(), String> {
     let signing_key = SigningKey::from_bytes(&sk_arr);
     let derived = crypto::derive_address(signing_key.verifying_key().as_bytes());
     if derived != address {
-        return Err(format!("wallet secret derives {derived}, expected {address}"));
+        return Err(format!(
+            "wallet secret derives {derived}, expected {address}"
+        ));
     }
 
     let utxos = parse_utxos(&utxos_path, Some(&address))?;
-    let raw_r = fs::read_to_string(&recipients_path).map_err(|e| format!("cannot read recipients: {e}"))?;
-    let rv: Value = serde_json::from_str(&raw_r).map_err(|e| format!("bad recipients JSON: {e}"))?;
-    let arr = rv.as_array().ok_or_else(|| "recipients JSON must be an array".to_string())?;
+    let raw_r =
+        fs::read_to_string(&recipients_path).map_err(|e| format!("cannot read recipients: {e}"))?;
+    let rv: Value =
+        serde_json::from_str(&raw_r).map_err(|e| format!("bad recipients JSON: {e}"))?;
+    let arr = rv
+        .as_array()
+        .ok_or_else(|| "recipients JSON must be an array".to_string())?;
     let mut recipients = Vec::with_capacity(arr.len());
     for r in arr {
         let address = r
@@ -585,7 +599,10 @@ fn run_sweep_chunks(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("bad --chunk-size: {e}"))?;
     let tip_height: Option<u64> = arg(args, "--tip-height")
-        .map(|v| v.parse::<u64>().map_err(|e| format!("bad --tip-height: {e}")))
+        .map(|v| {
+            v.parse::<u64>()
+                .map_err(|e| format!("bad --tip-height: {e}"))
+        })
         .transpose()?;
 
     let (from, signing_key) = if let Some(wallet_path) = arg(args, "--wallet") {
@@ -603,7 +620,9 @@ fn run_sweep_chunks(args: &[String]) -> Result<(), String> {
         let before = utxos.len();
         utxos.retain(|u| {
             !u.is_coinbase
-                || u.block_height.saturating_add(zion_core::emission::COINBASE_MATURITY) <= tip
+                || u.block_height
+                    .saturating_add(zion_core::emission::COINBASE_MATURITY)
+                    <= tip
         });
         if utxos.len() != before {
             println!(
@@ -621,9 +640,7 @@ fn run_sweep_chunks(args: &[String]) -> Result<(), String> {
     // transaction that the node rejects mid-broadcast.
     let script_utxos_skipped = utxos.iter().filter(|u| !u.script.is_empty()).count();
     if script_utxos_skipped > 0 {
-        println!(
-            "excluding {script_utxos_skipped} script/HTLC UTXO(s) from plain sweep"
-        );
+        println!("excluding {script_utxos_skipped} script/HTLC UTXO(s) from plain sweep");
         utxos.retain(|u| u.script.is_empty());
     }
     if utxos.is_empty() {
@@ -644,7 +661,11 @@ fn run_sweep_chunks(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {out_dir}: {e}"))?;
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
 
-    let hybrid_extra = if to.starts_with(zion_core::pqc::ADDRESS_PREFIX) { 39 } else { 0 };
+    let hybrid_extra = if to.starts_with(zion_core::pqc::ADDRESS_PREFIX) {
+        39
+    } else {
+        0
+    };
     let mut manifest = Vec::new();
     let mut total_amount: u64 = 0;
     let mut total_fee: u64 = 0;

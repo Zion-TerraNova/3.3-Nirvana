@@ -458,6 +458,7 @@ pub fn build_send_for_network(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_send_with_memo_for_network(
     signing_key: &SigningKey,
     change_address: &str,
@@ -559,9 +560,8 @@ pub fn build_hybrid_batch_payout(
         }
         + 70;
     let per_input = 132usize.saturating_add(witness_len.saturating_sub(96));
-    let max_inputs = ((fee::MAX_TX_SIZE.saturating_sub(52 + 2 * 66)) / per_input)
-        .min(fee::MAX_TX_INPUTS)
-        .max(1);
+    let max_inputs =
+        ((fee::MAX_TX_SIZE.saturating_sub(52 + 2 * 66)) / per_input).clamp(1, fee::MAX_TX_INPUTS);
     let (selected, total) = select_utxos(&eligible, target, max_inputs)?;
     let change = total - target;
 
@@ -699,9 +699,8 @@ pub fn build_hybrid_send_with_memo(
         }
         + 70;
     let per_input = 132usize.saturating_add(witness_len.saturating_sub(96));
-    let max_inputs = ((fee::MAX_TX_SIZE.saturating_sub(52 + 2 * 66)) / per_input)
-        .min(fee::MAX_TX_INPUTS)
-        .max(1);
+    let max_inputs =
+        ((fee::MAX_TX_SIZE.saturating_sub(52 + 2 * 66)) / per_input).clamp(1, fee::MAX_TX_INPUTS);
     let (selected, total) = select_utxos(&eligible, target, max_inputs)?;
 
     let (to_addr, to_script) = parse_output_address(to_address, network)?;

@@ -143,10 +143,7 @@ impl PeerManager {
             return false;
         }
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if active.len() >= self.max_inbound {
-            return false;
-        }
-        true
+        active.len() < self.max_inbound
     }
 
     /// Acquire an active inbound slot. Returns a guard that removes the peer

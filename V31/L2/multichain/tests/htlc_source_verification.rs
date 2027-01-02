@@ -1,6 +1,9 @@
 //! On-chain verification of a user's HTLC source lock (money path): the EVM
 //! `getLock` read and the ZION L1 UTXO/script match, against mock nodes.
 
+// Pomocné typy mock uzlu, jen v testu.
+#![allow(clippy::type_complexity)]
+
 mod support;
 
 use std::sync::{Arc, Mutex};

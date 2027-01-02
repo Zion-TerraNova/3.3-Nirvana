@@ -128,13 +128,7 @@ impl Solver {
                 return Vec::new();
             }
             let raw = slice::from_raw_parts(sols, nsols * PROOFSIZE);
-            raw.chunks_exact(PROOFSIZE)
-                .map(|c| {
-                    let mut a = [0u32; PROOFSIZE];
-                    a.copy_from_slice(c);
-                    a
-                })
-                .collect()
+            raw.as_chunks::<PROOFSIZE>().0.to_vec()
         }
     }
 }
@@ -285,7 +279,7 @@ pub fn verify_indices(
     }
     while level.len() > 1 {
         let mut next = Vec::with_capacity(level.len() / 2);
-        for pair in level.chunks_exact(2) {
+        for pair in level.as_chunks::<2>().0 {
             let mut x = [0u8; 18];
             for (slot, (a, b)) in x.iter_mut().zip(pair[0].iter().zip(pair[1].iter())) {
                 *slot = *a ^ *b;

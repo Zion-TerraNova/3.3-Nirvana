@@ -18,8 +18,8 @@
 //! If the collected leaves produce the same root as the last anchor, no
 //! new version is built — re-running the worker is a no-op.
 
-use crate::db::{AnchorMeta, OasisDb};
-use crate::error::{OasisError, OasisResult};
+use crate::db::OasisDb;
+use crate::error::OasisResult;
 use serde::Serialize;
 use zion_l1_types::oasis_anchor::snapshot_root;
 use zion_l1_types::oasis_anchor::{self, AnchorLeaf};

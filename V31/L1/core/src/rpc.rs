@@ -1464,20 +1464,35 @@ mod tests {
     #[test]
     fn public_rpc_blocks_peer_admin_methods_only() {
         for m in [
-            "unbanPeer", "banPeer", "addPeer", "removePeer", "stop", "setLogLevel",
-            "getAdminUnlocks", "adminUnlock",
+            "unbanPeer",
+            "banPeer",
+            "addPeer",
+            "removePeer",
+            "stop",
+            "setLogLevel",
+            "getAdminUnlocks",
+            "adminUnlock",
         ] {
             assert!(
-                is_public_rpc_blocked_method(&json!({"jsonrpc":"2.0","id":1,"method":m}).to_string()),
+                is_public_rpc_blocked_method(
+                    &json!({"jsonrpc":"2.0","id":1,"method":m}).to_string()
+                ),
                 "{m} must be blocked on public RPC"
             );
         }
         for m in [
-            "getChainInfo", "getBlockByHeight", "getTransaction", "submitUtxoTransaction",
-            "getUtxos", "getTemplate", "submitBlock",
+            "getChainInfo",
+            "getBlockByHeight",
+            "getTransaction",
+            "submitUtxoTransaction",
+            "getUtxos",
+            "getTemplate",
+            "submitBlock",
         ] {
             assert!(
-                !is_public_rpc_blocked_method(&json!({"jsonrpc":"2.0","id":1,"method":m}).to_string()),
+                !is_public_rpc_blocked_method(
+                    &json!({"jsonrpc":"2.0","id":1,"method":m}).to_string()
+                ),
                 "{m} must stay available on public RPC"
             );
         }

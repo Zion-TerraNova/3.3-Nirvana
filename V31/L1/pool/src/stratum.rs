@@ -1168,7 +1168,13 @@ impl StratumServer {
         let is_native = pl.is_native_payout_coin(coin);
         if crate::pool::external_share_accrues_pplns(is_native, &chain, coin, worker_name) {
             crate::pool::register_resolved_target(&mut pl, worker_name, &chain, &address);
-            pl.record_share_with_diff_for_coin(worker_name, worker_name, height, weight.max(1), coin);
+            pl.record_share_with_diff_for_coin(
+                worker_name,
+                worker_name,
+                height,
+                weight.max(1),
+                coin,
+            );
         } else {
             pl.record_revenue_boost_share(coin, weight);
         }
@@ -1853,6 +1859,8 @@ impl StratumServer {
     /// (native quantus-node via `native_pick_job`, else the upstream bridge)
     /// and shares flow through `forward_by_ticker("QTU", ..)` — identical
     /// validation, upstream forwarding and PPLNS accounting.
+    // Odeslání v podmínce `match` by schovalo vedlejší účinek a měnilo propad větví.
+    #[allow(clippy::collapsible_match)]
     async fn handle_qtu_session<R, W>(
         &self,
         first_line: String,
@@ -2385,6 +2393,8 @@ impl StratumServer {
         })?
     }
 
+    // Odeslání v podmínce `match` by schovalo vedlejší účinek a měnilo propad větví.
+    #[allow(clippy::collapsible_match)]
     async fn handle_pearl_session<R, W>(
         &self,
         first_line: String,

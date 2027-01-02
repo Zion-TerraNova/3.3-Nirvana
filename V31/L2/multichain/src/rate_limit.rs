@@ -60,6 +60,9 @@ impl TokenBucket {
 #[derive(Clone)]
 pub struct RateLimiter {
     ip_buckets: Arc<Mutex<HashMap<IpAddr, TokenBucket>>>,
+    /// Health probes are counted apart: a probe that arrived first used to
+    /// create the client's only bucket with the strict health limit.
+    health_buckets: Arc<Mutex<HashMap<IpAddr, TokenBucket>>>,
     user_buckets: Arc<Mutex<HashMap<String, TokenBucket>>>,
     rate: f64,
     burst: f64,
@@ -78,6 +81,7 @@ impl RateLimiter {
     pub fn new(config: &ServerConfig) -> Self {
         Self {
             ip_buckets: Arc::new(Mutex::new(HashMap::new())),
+            health_buckets: Arc::new(Mutex::new(HashMap::new())),
             user_buckets: Arc::new(Mutex::new(HashMap::new())),
             rate: config.rate_limit.requests_per_second,
             burst: f64::from(config.rate_limit.burst),
@@ -108,6 +112,12 @@ impl RateLimiter {
             }
         }
         {
+            let mut buckets = self.health_buckets.lock().await;
+            if buckets.len() > self.max_ip_entries {
+                buckets.retain(|_, b| b.tokens > 0.5);
+            }
+        }
+        {
             let mut buckets = self.user_buckets.lock().await;
             if buckets.len() > self.max_user_entries {
                 buckets.retain(|_, b| b.tokens > 0.5);
@@ -117,12 +127,22 @@ impl RateLimiter {
     }
 
     /// Check (and record) a request from `addr`. Returns `true` if allowed.
-    pub async fn check(&self, addr: SocketAddr) -> bool {
+    pub async fn check(&self, ip: IpAddr) -> bool {
         self.maybe_evict().await;
         let mut buckets = self.ip_buckets.lock().await;
         let bucket = buckets
-            .entry(addr.ip())
+            .entry(ip)
             .or_insert_with(|| TokenBucket::new(self.rate, self.burst));
+        bucket.try_consume()
+    }
+
+    /// Health probes: 1 req/s, burst 5 (FIND-020).
+    async fn check_health(&self, ip: IpAddr) -> bool {
+        self.maybe_evict().await;
+        let mut buckets = self.health_buckets.lock().await;
+        let bucket = buckets
+            .entry(ip)
+            .or_insert_with(|| TokenBucket::new(self.rate.min(1.0), self.burst.min(5.0)));
         bucket.try_consume()
     }
 
@@ -142,6 +162,22 @@ impl RateLimiter {
     }
 }
 
+/// Address the limits apply to.
+///
+/// The web apps and nginx reach the gateway over loopback, so the peer address
+/// is the same for every visitor; they pass the real one in `X-Real-IP`. The
+/// header is trusted only from loopback, a remote caller cannot set its own.
+fn client_ip(peer: SocketAddr, req: &Request<Body>) -> IpAddr {
+    if !peer.ip().is_loopback() {
+        return peer.ip();
+    }
+    req.headers()
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_else(|| peer.ip())
+}
+
 /// Tower/Axum middleware that enforces API key auth, per-IP and per-user
 /// token-bucket rate limits. Per-user limits apply to authenticated callers
 /// in addition to the per-IP limits.
@@ -153,18 +189,13 @@ pub async fn auth_rate_limit(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let path = req.uri().path();
+    let ip = client_ip(addr, &req);
 
     // Health endpoint: apply a separate, stricter rate limit (FIND-020).
     // This prevents unbounded health-check polling while still allowing
     // load balancers to probe at a reasonable rate.
     if path == "/health" || path == "/v1/multichain/health" {
-        // Health checks share the IP bucket but with a lower effective burst.
-        // We consume a token but use a stricter limit: 1 req/sec, burst 5.
-        let mut buckets = limiter.ip_buckets.lock().await;
-        let bucket = buckets
-            .entry(addr.ip())
-            .or_insert_with(|| TokenBucket::new(limiter.rate.min(1.0), limiter.burst.min(5.0)));
-        if !bucket.try_consume() {
+        if !limiter.check_health(ip).await {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         return Ok(next.run(req).await);
@@ -194,7 +225,7 @@ pub async fn auth_rate_limit(
     }
 
     // Per-IP token bucket.
-    if !limiter.check(addr).await {
+    if !limiter.check(ip).await {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
 
@@ -279,10 +310,49 @@ mod tests {
         let limiter = RateLimiter::new(&config);
 
         // First request consumes the single token for the IP.
-        let first: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-        assert!(limiter.check(first).await);
-        // Rotating the source port must not bypass the per-IP bucket.
-        let second: SocketAddr = "127.0.0.1:5678".parse().unwrap();
-        assert!(!limiter.check(second).await);
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(limiter.check(ip).await);
+        assert!(!limiter.check(ip).await);
+    }
+
+    #[tokio::test]
+    async fn health_probes_do_not_use_up_the_request_limit() {
+        let mut config = ServerConfig::default();
+        config.rate_limit.requests_per_second = 0.0;
+        config.rate_limit.burst = 50;
+        let limiter = RateLimiter::new(&config);
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        for _ in 0..5 {
+            assert!(limiter.check_health(ip).await);
+        }
+        assert!(!limiter.check_health(ip).await);
+        for _ in 0..50 {
+            assert!(limiter.check(ip).await);
+        }
+        assert!(!limiter.check(ip).await);
+    }
+
+    #[test]
+    fn visitors_behind_our_own_proxy_are_told_apart() {
+        let request = |header: Option<&str>| {
+            let mut builder = Request::builder().uri("/v1/swap/pools");
+            if let Some(value) = header {
+                builder = builder.header("x-real-ip", value);
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        let local: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let remote: SocketAddr = "198.51.100.7:1234".parse().unwrap();
+        let visitor: IpAddr = "203.0.113.9".parse().unwrap();
+
+        assert_eq!(client_ip(local, &request(Some("203.0.113.9"))), visitor);
+        assert_eq!(client_ip(local, &request(None)), local.ip());
+        assert_eq!(client_ip(local, &request(Some("nonsense"))), local.ip());
+        // Someone calling from outside cannot pick the address they are counted under.
+        assert_eq!(
+            client_ip(remote, &request(Some("203.0.113.9"))),
+            remote.ip()
+        );
     }
 }

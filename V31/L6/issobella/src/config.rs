@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 /// Canonical V31 mainnet Issobella fund address.
-pub const DEFAULT_ISSOBELLA_FUND_ADDRESS: &str = "zpq1m65raque5t9znyn36mtet0ynjvfy5zga3lsy8sd6w0zny3ypglvxusjfgzwkz9";
+pub const DEFAULT_ISSOBELLA_FUND_ADDRESS: &str =
+    "zpq1m65raque5t9znyn36mtet0ynjvfy5zga3lsy8sd6w0zny3ypglvxusjfgzwkz9";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IssobellaConfig {

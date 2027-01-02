@@ -195,8 +195,18 @@ mod tests {
         .await
         .unwrap();
 
-        swap.claim(SECRET, RECIPIENT, &mut transfer).await.unwrap();
-        assert_eq!(transfer.status, TransferStatus::Completed);
+        // Claim míří na chain, kde zámek leží (Base). Jiný chain se odmítne.
+        assert!(swap.claim(SECRET, RECIPIENT, &mut transfer).await.is_err());
+        let locked = transfer.source.clone();
+        let mut claim = Transfer::new(
+            "warp-smoke-claim",
+            TransferDirection::Htlc,
+            locked.clone(),
+            locked,
+        );
+        claim.hashlock = Some(hashlock);
+        swap.claim(SECRET, RECIPIENT, &mut claim).await.unwrap();
+        assert_eq!(claim.status, TransferStatus::Completed);
 
         let record = swap
             .get_record(&hashlock.to_hex())

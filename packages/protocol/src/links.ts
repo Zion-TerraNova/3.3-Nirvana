@@ -23,8 +23,8 @@ export const ZION_LINKS = {
   ops: "https://dashboard.zionterranova.com",
   /** Starý plný web 2.9 dApp (do paritních portů, D-045/D-097 fallback). */
   legacyDapp: "https://dapp.zionterranova.com",
-  /** Veřejný open-source git repozitář / release mirror (interní Yose144/Zion-3.3Nirvana není pro veřejnost dostupné). */
-  github: "https://github.com/Zion-TerraNova/v3-Mainnet",
+  /** Veřejný open-source git repozitář a vydání (interní Yose144/Zion-3.3Nirvana není pro veřejnost dostupné). */
+  github: "https://github.com/Zion-TerraNova/3.3-Nirvana",
 } as const;
 
 /** Fallback Brána URL: prázdný, relativní `/` nebo starý apex root → onboard. subdoména. */

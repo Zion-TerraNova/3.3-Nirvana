@@ -127,8 +127,8 @@ async fn miner_claims_job_and_reports_completion() {
 /// výsledků scanu), ne placeholder `blake3(input_hash)`.
 #[tokio::test]
 async fn miner_computes_science_spec_job() {
-    let spec_hash = zion_miner::ncl_science::spec_input_hash("alcubierre-ekam-scan")
-        .expect("známý pilot spec");
+    let spec_hash =
+        zion_miner::ncl_science::spec_input_hash("alcubierre-ekam-scan").expect("známý pilot spec");
     let expected_output = zion_miner::ncl_science::compute_science_output(&spec_hash)
         .expect("science output pro spec hash");
     let placeholder = blake3::hash(spec_hash.as_bytes()).to_hex().to_string();
@@ -207,7 +207,10 @@ async fn miner_computes_science_spec_job() {
         }
     }
 
-    assert_eq!(final_status, "Completed", "science job nedoběhl do Completed");
+    assert_eq!(
+        final_status, "Completed",
+        "science job nedoběhl do Completed"
+    );
     assert_eq!(
         output_hash, expected_output,
         "output_hash neodpovídá blake3(kanonického výsledku specu)"
